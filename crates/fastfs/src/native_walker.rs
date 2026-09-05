@@ -54,7 +54,7 @@ pub(crate) struct NativeWalker {
     options: NativeWalkOptions,
     current_dir: PathBuf,
     user_globs: Arc<UserGlobSet>,
-    global_rules: Arc<[RuleTemplate]>,
+    global_rules: Arc<std::sync::OnceLock<Arc<[RuleTemplate]>>>,
 }
 
 #[derive(Clone)]
@@ -104,18 +104,12 @@ impl NativeWalker {
         }
 
         let user_globs = UserGlobSet::parse(&options.globs)?;
-        let global_rules = if options.no_ignore {
-            Vec::new()
-        } else {
-            load_global_rule_templates()
-        };
-
         Ok(Self {
             roots: root_specs.into(),
             options,
             current_dir,
             user_globs: Arc::new(user_globs),
-            global_rules: global_rules.into(),
+            global_rules: Arc::new(std::sync::OnceLock::new()),
         })
     }
 
@@ -183,8 +177,6 @@ impl NativeWalker {
                 root_base.clone()
             };
 
-            let (context, context_errors) = self.initial_context(&root_dir);
-            work.extend(context_errors.into_iter().map(WorkItem::Error));
             if metadata.file_type().is_symlink() {
                 if !self.options.follow_links {
                     continue;
@@ -198,6 +190,8 @@ impl NativeWalker {
                         )]));
                     }
                     Ok(target) if target.is_dir() => {
+                        let (context, context_errors) = self.initial_context(&root_dir);
+                        work.extend(context_errors.into_iter().map(WorkItem::Error));
                         if register_directory(runtime, &root.traversal_path, &root.display_path)
                             .unwrap_or_else(|error| {
                                 work.push(WorkItem::Error(error));
@@ -234,6 +228,8 @@ impl NativeWalker {
                         false
                     })
             {
+                let (context, context_errors) = self.initial_context(&root_dir);
+                work.extend(context_errors.into_iter().map(WorkItem::Error));
                 work.push(WorkItem::Directory(DirectoryTask {
                     path: root.traversal_path.clone(),
                     display_path: root.display_path.clone(),
@@ -251,10 +247,13 @@ impl NativeWalker {
         }
 
         let mut context = RuleChain::empty();
-        if !self.global_rules.is_empty() {
+        let global_rules = self
+            .global_rules
+            .get_or_init(|| load_global_rule_templates().into());
+        if !global_rules.is_empty() {
             context = context.extend(IgnoreLayer::from_templates(
                 root_dir.to_path_buf(),
-                Arc::clone(&self.global_rules),
+                Arc::clone(global_rules),
             ));
         }
 

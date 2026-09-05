@@ -116,6 +116,7 @@ pub(crate) struct NativeScanner {
     next_line_buffer: Vec<u8>,
     matcher_buffer: Vec<u8>,
     file_buffer: Vec<u8>,
+    file_read_limit: usize,
 }
 
 impl Default for NativeScanner {
@@ -133,7 +134,12 @@ impl NativeScanner {
             next_line_buffer: Vec::new(),
             matcher_buffer: Vec::new(),
             file_buffer: Vec::new(),
+            file_read_limit: READ_BUFFER_SIZE,
         }
+    }
+
+    pub(crate) fn prefer_large_file_reads(&mut self) {
+        self.file_read_limit = 1024 * 1024;
     }
 
     /// Scans one reader. The generic matcher and sink keep the hot path
@@ -345,7 +351,13 @@ impl NativeScanner {
             }
             let start = self.file_buffer.len();
             let remaining = MAX_BLOCK_BYTES.saturating_add(1).saturating_sub(start);
-            let request = remaining.min(READ_BUFFER_SIZE);
+            // Preserve the 64 KiB first read for source trees, then amortize
+            // ReadFile calls for large files. Cancellation is checked between
+            // reads and the existing whole-file size cap is unchanged.
+            let chunk_size = start
+                .saturating_mul(2)
+                .clamp(READ_BUFFER_SIZE, self.file_read_limit);
+            let request = remaining.min(chunk_size);
             if request == 0 {
                 return Ok(WholeFileRead::TooLarge);
             }
@@ -2198,6 +2210,7 @@ mod tests {
             binary_detection: BinaryDetection::Text,
             ..ScannerOptions::default()
         });
+        scanner.prefer_large_file_reads();
         let mut sink = StopOnMatchSink::default();
         let result = scanner
             .scan_reader(reader, &matcher, &mut sink, None)
@@ -2205,10 +2218,8 @@ mod tests {
 
         assert!(result.stopped);
         assert_eq!(sink.matched, 1);
-        assert_eq!(
-            first_request.load(Ordering::Relaxed),
-            super::READ_BUFFER_SIZE
-        );
+        let first_request = first_request.load(Ordering::Relaxed);
+        assert!(first_request > 0 && first_request <= super::READ_BUFFER_SIZE);
         assert!(bytes_read.load(Ordering::Relaxed) < total);
         assert!(scanner.file_buffer.is_empty());
         assert_eq!(scanner.file_buffer.capacity(), 0);

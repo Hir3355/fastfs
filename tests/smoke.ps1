@@ -414,4 +414,22 @@ if ($contentAfterError.Count -ne 2) {
     throw 'head の停止状態が次の FastFs 呼び出しへ残留しました'
 }
 
+$nested = @(fastfs cat $batchTextPath | ForEach-Object {
+    $inner = @(fastfs cat (Join-Path $fixtureRoot 'one.txt') | head 1)
+    if ($inner.Count -ne 1 -or $inner[0] -ne 'alpha') { throw 'Nested head failed' }
+    $_
+} | head 1)
+if ($nested.Count -ne 1 -or $nested[0] -ne 'line-0000') {
+    throw 'Nested native producers did not stop at the requested limit'
+}
+$allAfterNested = @(fastfs cat $batchTextPath)
+if ($allAfterNested.Count -ne 1025 -or $allAfterNested[0] -isnot [string]) {
+    throw 'Text batching changed the output type or retained cancellation'
+}
+$asciiCombining = ('a' * 8000) + "e$([char]0x0301)x"
+$asciiCombiningPrefix = $asciiCombining | head -c 8001
+if ($asciiCombiningPrefix -cne $asciiCombining.Substring(0, 8002)) {
+    throw 'ASCII prefix optimization split a combining character'
+}
+
 Write-Output 'FastFs のスモークテストに成功しました'

@@ -100,6 +100,17 @@ public sealed class SelectFastFsHeadCommand : PSCmdlet
         var buffer = _characterBuffer
             ?? throw new InvalidOperationException("文字バッファが初期化されていません");
         var span = value.AsSpan();
+        // Vectorized fast path for ordinary ASCII output. CRLF and combining
+        // characters continue through the grapheme-aware implementation below.
+        var asciiCandidate = span[..((int)Math.Min(remainingCharacters, span.Length - 1) + 1)];
+        if (asciiCandidate.IndexOfAnyExceptInRange('\0', '\x7f') < 0
+            && asciiCandidate.IndexOf('\r') < 0)
+        {
+            var count = (int)Math.Min(remainingCharacters, span.Length);
+            buffer.Append(span[..count]);
+            _usedCharacters += count;
+            return;
+        }
         var asciiOffset = 0;
         var asciiCount = 0L;
         while (asciiOffset < span.Length && asciiCount < remainingCharacters)

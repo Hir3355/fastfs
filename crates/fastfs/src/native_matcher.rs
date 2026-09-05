@@ -17,7 +17,7 @@ use regex_syntax::{
 };
 use std::error::Error;
 use std::fmt;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 const MAX_FAST_LITERALS: usize = 128;
 const MAX_FAST_LITERAL_BYTES: usize = 8 * 1024;
@@ -72,7 +72,7 @@ pub(crate) struct FastLiteralMatcher {
 
 #[derive(Clone)]
 enum LiteralEngine {
-    Single(Box<[u8]>),
+    Single(Arc<memmem::Finder<'static>>),
     Multiple(AhoCorasick),
 }
 
@@ -216,7 +216,7 @@ impl FastLiteralMatcher {
         fallback: Option<Regex>,
     ) -> Result<Self, MatcherError> {
         let engine = if literals.len() == 1 && !ascii_case_insensitive {
-            LiteralEngine::Single(literals.into_iter().next().unwrap().into_boxed_slice())
+            LiteralEngine::Single(Arc::new(memmem::Finder::new(&literals[0]).into_owned()))
         } else {
             let mut builder = AhoCorasickBuilder::new();
             builder.ascii_case_insensitive(ascii_case_insensitive);
@@ -297,14 +297,14 @@ fn find_single_literal(
     haystack: &[u8],
     at: usize,
     end: usize,
-    needle: &[u8],
+    needle: &memmem::Finder<'_>,
     word_regexp: bool,
 ) -> Option<MatchRange> {
     let mut cursor = at;
     while cursor < end {
-        let relative = memmem::find(&haystack[cursor..end], needle)?;
+        let relative = needle.find(&haystack[cursor..end])?;
         let start = cursor + relative;
-        let matched_end = start + needle.len();
+        let matched_end = start + needle.needle().len();
         let range = MatchRange {
             start,
             end: matched_end,

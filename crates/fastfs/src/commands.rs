@@ -1,5 +1,5 @@
 use crate::wire::{Emitter, EntryKind};
-use memchr::memchr_iter;
+use memchr::{memchr, memchr_iter};
 use std::ffi::OsString;
 use std::fs::{self, DirEntry, File, FileTimes, FileType, OpenOptions};
 use std::io::{self, BufRead, BufReader};
@@ -407,8 +407,13 @@ fn parse_positive_line_number(value: &str) -> Option<u64> {
 }
 
 fn emit_file_range(path: &Path, file: File, range: SedLineRange, emitter: &mut Emitter) {
-    let mut reader = BufReader::with_capacity(64 * 1024, file);
-    match skip_lines(&mut reader, range.start - 1) {
+    let capacity = if range.start < 256 {
+        16 * 1024
+    } else {
+        256 * 1024
+    };
+    let mut reader = BufReader::with_capacity(capacity, file);
+    match skip_lines(&mut reader, range.start - 1, || emitter.is_stopped()) {
         Ok(true) => {}
         Ok(false) => return,
         Err(error) => {
@@ -417,51 +422,39 @@ fn emit_file_range(path: &Path, file: File, range: SedLineRange, emitter: &mut E
         }
     }
 
-    let mut remaining = range.end.map(|end| end - range.start + 1);
-    let mut bytes = Vec::with_capacity(1024);
-    loop {
-        if remaining == Some(0) {
-            return;
-        }
-        bytes.clear();
-        match reader.read_until(b'\n', &mut bytes) {
-            Ok(0) => return,
-            Ok(_) => {
-                strip_line_ending(&mut bytes);
-                let value = String::from_utf8_lossy(&bytes);
-                if !emitter.text(&value) {
-                    return;
-                }
-                if let Some(value) = &mut remaining {
-                    *value -= 1;
-                }
-            }
-            Err(error) => {
-                emit_io_error("ReadFailed", path, error, emitter);
-                return;
-            }
-        }
+    if let Err(error) = emit_reader_lines(
+        &mut reader,
+        range.end.map(|end| end - range.start + 1),
+        emitter,
+    ) {
+        emit_io_error("ReadFailed", path, error, emitter);
     }
 }
 
-fn skip_lines<R: BufRead>(reader: &mut R, mut count: u64) -> io::Result<bool> {
+fn skip_lines<R: BufRead>(
+    reader: &mut R,
+    mut count: u64,
+    mut stopped: impl FnMut() -> bool,
+) -> io::Result<bool> {
     while count > 0 {
+        if stopped() {
+            return Ok(false);
+        }
         let (consumed, reached_target) = {
             let available = reader.fill_buf()?;
             if available.is_empty() {
                 return Ok(false);
             }
-            let mut consumed = available.len();
-            let mut reached_target = false;
-            for position in memchr_iter(b'\n', available) {
-                count -= 1;
-                if count == 0 {
-                    consumed = position + 1;
-                    reached_target = true;
-                    break;
-                }
+            // Iterator::count uses memchr's vectorized newline counter. Locate
+            // individual boundaries only in the final buffer containing the target.
+            let newlines = memchr_iter(b'\n', available).count() as u64;
+            if newlines < count {
+                count -= newlines;
+                (available.len(), false)
+            } else {
+                let position = newline_position(available, count as usize);
+                (position + 1, true)
             }
-            (consumed, reached_target)
         };
         reader.consume(consumed);
         if reached_target {
@@ -469,6 +462,27 @@ fn skip_lines<R: BufRead>(reader: &mut R, mut count: u64) -> io::Result<bool> {
         }
     }
     Ok(true)
+}
+
+fn newline_position(mut bytes: &[u8], mut ordinal: usize) -> usize {
+    let mut offset = 0;
+    // Narrow dense buffers with SIMD counts instead of visiting tens of
+    // thousands of preceding newlines. The ordinal is 1-based and known valid.
+    while bytes.len() > 512 && ordinal > 16 {
+        let middle = bytes.len() / 2;
+        let left_count = memchr_iter(b'\n', &bytes[..middle]).count();
+        if left_count < ordinal {
+            offset += middle;
+            bytes = &bytes[middle..];
+            ordinal -= left_count;
+        } else {
+            bytes = &bytes[..middle];
+        }
+    }
+    offset
+        + memchr_iter(b'\n', bytes)
+            .nth(ordinal - 1)
+            .expect("newline count includes the target")
 }
 
 #[cfg(windows)]
@@ -489,33 +503,59 @@ fn open_sequential(path: &Path) -> io::Result<File> {
 
 fn emit_file_lines(path: &Path, file: File, emitter: &mut Emitter) {
     let mut reader = BufReader::with_capacity(64 * 1024, file);
-    let mut bytes = Vec::with_capacity(1024);
-    loop {
-        bytes.clear();
-        match reader.read_until(b'\n', &mut bytes) {
-            Ok(0) => break,
-            Ok(_) => {
-                strip_line_ending(&mut bytes);
-                let value = String::from_utf8_lossy(&bytes);
-                if !emitter.text(&value) {
-                    return;
-                }
-            }
-            Err(error) => {
-                emit_io_error("ReadFailed", path, error, emitter);
-                return;
-            }
-        }
+    if let Err(error) = emit_reader_lines(&mut reader, None, emitter) {
+        emit_io_error("ReadFailed", path, error, emitter);
     }
 }
 
-fn strip_line_ending(bytes: &mut Vec<u8>) {
-    if bytes.last() == Some(&b'\n') {
-        bytes.pop();
-        if bytes.last() == Some(&b'\r') {
-            bytes.pop();
+fn emit_reader_lines<R: BufRead>(
+    reader: &mut R,
+    mut remaining: Option<u64>,
+    emitter: &mut Emitter,
+) -> io::Result<()> {
+    // Most lines borrow the read buffer directly. Only a line crossing buffer
+    // boundaries needs a scratch allocation; UTF-8 replacement stays unchanged.
+    let mut pending = Vec::new();
+    while remaining != Some(0) && !emitter.is_stopped() {
+        let available = match reader.fill_buf() {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        };
+        if available.is_empty() {
+            if !pending.is_empty() {
+                emitter.text(&String::from_utf8_lossy(&pending));
+            }
+            return Ok(());
         }
+        let mut offset = 0;
+        while let Some(end) = memchr(b'\n', &available[offset..]) {
+            let end = offset + end;
+            let bytes = if pending.is_empty() {
+                &available[offset..end]
+            } else {
+                pending.extend_from_slice(&available[offset..end]);
+                &pending
+            };
+            let bytes = bytes.strip_suffix(b"\r").unwrap_or(bytes);
+            if !emitter.text(&String::from_utf8_lossy(bytes)) {
+                return Ok(());
+            }
+            pending.clear();
+            if let Some(value) = &mut remaining {
+                *value -= 1;
+                if *value == 0 {
+                    reader.consume(end + 1);
+                    return Ok(());
+                }
+            }
+            offset = end + 1;
+        }
+        pending.extend_from_slice(&available[offset..]);
+        let consumed = available.len();
+        reader.consume(consumed);
     }
+    Ok(())
 }
 
 struct NamedEntry {
@@ -910,8 +950,156 @@ fn wildcard_matches_text(pattern: &[char], value: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{SedLineRange, parse_sed_print_script, skip_lines, wildcard_matches};
+    use super::{
+        SedLineRange, emit_reader_lines, parse_sed_print_script, skip_lines, touch_path,
+        wildcard_matches,
+    };
+    use crate::wire::Emitter;
+    use std::ffi::c_void;
     use std::io::{BufReader, Cursor, Read};
+
+    extern "system" fn collect_lines(data: *const u8, length: usize, context: *mut c_void) -> i32 {
+        // SAFETY: The test owns the Vec until the emitter has finished and the
+        // native callback owns the event buffer for the duration of this call.
+        let (data, lines) = unsafe {
+            (
+                std::slice::from_raw_parts(data, length),
+                &mut *context.cast::<Vec<String>>(),
+            )
+        };
+        assert_eq!(data[0], 2);
+        let count = u32::from_le_bytes(data[1..5].try_into().unwrap());
+        let mut offset = 5;
+        for _ in 0..count {
+            let length = u32::from_le_bytes(data[offset..offset + 4].try_into().unwrap()) as usize;
+            offset += 4;
+            lines.push(
+                std::str::from_utf8(&data[offset..offset + length])
+                    .unwrap()
+                    .to_owned(),
+            );
+            offset += length;
+        }
+        0
+    }
+
+    #[test]
+    fn borrowed_line_reader_preserves_boundaries_and_utf8_replacement() {
+        let mut data = b"\nalpha\r\n\r\n\xff\xf0\x9f\n".to_vec();
+        data.extend_from_slice("日本語 e\u{301} 👩🏽‍💻\n".as_bytes());
+        data.extend_from_slice(&vec![b'x'; 65539]);
+        data.extend_from_slice(b"\r\nlast\r");
+        let expected = [
+            "".to_owned(),
+            "alpha".into(),
+            "".into(),
+            "��".into(),
+            "日本語 e\u{301} 👩🏽‍💻".into(),
+            "x".repeat(65539),
+            "last\r".into(),
+        ];
+        for capacity in [1, 2, 3, 7, 65536] {
+            for limit in [None, Some(0), Some(1), Some(4), Some(7), Some(100)] {
+                let mut reader = BufReader::with_capacity(capacity, Cursor::new(&data));
+                let mut lines: Vec<String> = Vec::new();
+                let mut emitter =
+                    Emitter::new(collect_lines, (&mut lines as *mut Vec<String>).cast(), None);
+                emit_reader_lines(&mut reader, limit, &mut emitter).unwrap();
+                emitter.finish();
+                let take = limit
+                    .unwrap_or(expected.len() as u64)
+                    .min(expected.len() as u64) as usize;
+                assert_eq!(
+                    lines,
+                    expected[..take],
+                    "capacity={capacity}, limit={limit:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn borrowed_line_reader_has_no_phantom_final_line() {
+        for (data, expected) in [
+            (b"".as_slice(), vec![]),
+            (b"\n".as_slice(), vec!["".to_owned()]),
+        ] {
+            let mut lines: Vec<String> = Vec::new();
+            let mut emitter =
+                Emitter::new(collect_lines, (&mut lines as *mut Vec<String>).cast(), None);
+            emit_reader_lines(&mut Cursor::new(data), None, &mut emitter).unwrap();
+            emitter.finish();
+            assert_eq!(lines, expected);
+        }
+    }
+
+    #[test]
+    fn sed_skip_observes_cancellation_between_buffers() {
+        let data = vec![b'x'; 10000];
+        let mut reader = BufReader::with_capacity(32, Cursor::new(data));
+        let mut polls = 0;
+        assert!(
+            !skip_lines(&mut reader, 1, || {
+                polls += 1;
+                polls == 3
+            })
+            .unwrap()
+        );
+        assert_eq!(reader.into_inner().position(), 64);
+    }
+
+    #[test]
+    fn sed_skip_selects_dense_buffer_offsets_and_eof_exactly() {
+        let data = (0..10000)
+            .map(|i| format!("row-{i}\r\n"))
+            .collect::<String>();
+        let positions: Vec<_> = memchr::memchr_iter(b'\n', data.as_bytes()).collect();
+        for capacity in [32, 127, 65536, 262144] {
+            for count in [1, 17, 1000, 9999, 10000, 10001] {
+                let mut reader = BufReader::with_capacity(capacity, Cursor::new(data.as_bytes()));
+                let found = skip_lines(&mut reader, count, || false).unwrap();
+                assert_eq!(found, count <= 10000);
+                let mut remaining = String::new();
+                reader.read_to_string(&mut remaining).unwrap();
+                let offset = positions
+                    .get(count as usize - 1)
+                    .map_or(data.len(), |p| p + 1);
+                assert_eq!(
+                    remaining,
+                    data[offset..],
+                    "capacity={capacity}, count={count}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn touch_preserves_contents_and_updates_timestamp() {
+        let root = std::env::temp_dir().join(format!("fastfs-touch-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("existing.txt");
+        std::fs::write(&path, b"keep contents").unwrap();
+        let modified = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1700000000);
+        let result = touch_path(&path, modified).unwrap();
+        assert_eq!(result.modified().unwrap(), modified);
+        assert_eq!(std::fs::read(&path).unwrap(), b"keep contents");
+        let new_path = root.join("new.txt");
+        assert_eq!(touch_path(&new_path, modified).unwrap().len(), 0);
+        #[cfg(windows)]
+        {
+            let original_permissions = std::fs::metadata(&path).unwrap().permissions();
+            let mut readonly = original_permissions.clone();
+            readonly.set_readonly(true);
+            std::fs::set_permissions(&path, readonly).unwrap();
+            let result = touch_path(&path, modified);
+            std::fs::set_permissions(&path, original_permissions).unwrap();
+            assert_eq!(
+                result.unwrap_err().1.kind(),
+                std::io::ErrorKind::PermissionDenied
+            );
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn sed_print_script_supports_single_bounded_and_open_ranges() {
@@ -948,13 +1136,13 @@ mod tests {
     #[test]
     fn sed_skip_lines_handles_buffer_and_eof_boundaries() {
         let mut reader = BufReader::with_capacity(3, Cursor::new(b"a\nbb\nccc"));
-        assert!(skip_lines(&mut reader, 2).unwrap());
+        assert!(skip_lines(&mut reader, 2, || false).unwrap());
         let mut remainder = String::new();
         reader.read_to_string(&mut remainder).unwrap();
         assert_eq!(remainder, "ccc");
 
         let mut reader = BufReader::with_capacity(2, Cursor::new(b"a\nb"));
-        assert!(!skip_lines(&mut reader, 2).unwrap());
+        assert!(!skip_lines(&mut reader, 2, || false).unwrap());
     }
 
     #[test]

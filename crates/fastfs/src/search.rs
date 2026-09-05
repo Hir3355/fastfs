@@ -182,6 +182,11 @@ fn search_sequential(
     emitter: &mut Emitter,
 ) {
     let mut scanner = build_scanner(options);
+    if sequential_hint {
+        // Explicit files can amortize I/O with larger reads. Keep tree searches
+        // on small reads so concurrent workers and early output stay responsive.
+        scanner.prefer_large_file_reads();
+    }
     let cancellation = emitter.cancellation();
     for entry in walker.build() {
         if emitter.is_stopped() {
@@ -367,7 +372,9 @@ fn search_parallel_walk(
             let options = Arc::new(options);
             walker.run_parallel(thread_count, move || {
                 let sender = sender.clone();
-                let matcher = Arc::clone(&matcher);
+                // Regex clones share the compiled program but get independent
+                // scratch pools, avoiding contention between search workers.
+                let matcher = (*matcher).clone();
                 let options = Arc::clone(&options);
                 let stopped = Arc::clone(&worker_stopped);
                 let output_gate = Arc::clone(&worker_gate);
@@ -490,7 +497,7 @@ fn search_paths(
             let output_gate = Arc::clone(&output_gate);
             let next = Arc::clone(&next);
             let paths = Arc::clone(&paths);
-            let matcher = Arc::clone(&matcher);
+            let matcher = (*matcher).clone();
             let options = Arc::clone(&options);
             scope.spawn(move || {
                 let mut scanner = build_scanner(&options);

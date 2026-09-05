@@ -1,6 +1,6 @@
 @{
     RootModule = 'FastFs.PowerShell.dll'
-    ModuleVersion = '0.6.2'
+    ModuleVersion = '0.7.0'
     GUID = 'd44bd8c8-2398-4bf4-9f57-aaf3d850bb72'
     Author = 'FastFs contributors'
     CompanyName = 'Community'
