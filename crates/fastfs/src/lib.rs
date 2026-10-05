@@ -206,7 +206,7 @@ unsafe fn execute_ffi(
     }
 }
 
-static VERSION: &[u8] = b"0.6.2\0";
+static VERSION: &[u8] = concat!(env!("CARGO_PKG_VERSION"), "\0").as_bytes();
 
 #[unsafe(no_mangle)]
 pub extern "system" fn fastfs_abi_version() -> u32 {

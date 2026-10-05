@@ -13,12 +13,13 @@ if (-not $SkipBuild) {
 
 $manifestPath = Join-Path $sourceDirectory 'FastFs.psd1'
 $manifest = Import-PowerShellDataFile -LiteralPath $manifestPath
-$documents = [Environment]::GetFolderPath([Environment+SpecialFolder]::MyDocuments)
-if ([string]::IsNullOrWhiteSpace($documents)) {
-    throw '現在のユーザーのドキュメントディレクトリを取得できませんでした'
+$userProfile = [Environment]::GetFolderPath([Environment+SpecialFolder]::UserProfile)
+if ([string]::IsNullOrWhiteSpace($userProfile)) {
+    throw '現在のユーザーのプロファイルディレクトリを取得できませんでした'
 }
 
-$destination = Join-Path $documents "PowerShell\Modules\FastFs\$($manifest.ModuleVersion)"
+$moduleDirectory = Join-Path $userProfile 'PowerShell\Modules'
+$destination = Join-Path $moduleDirectory "FastFs\$($manifest.ModuleVersion)"
 [IO.Directory]::CreateDirectory($destination) | Out-Null
 $destinationPrefix = $destination + [IO.Path]::DirectorySeparatorChar
 $loadedFromDestination = Get-Module | Where-Object {
@@ -43,5 +44,14 @@ foreach ($name in @(
 )) {
     Copy-Item -LiteralPath (Join-Path $sourceDirectory $name) -Destination $destination
 }
+
+# This location is independent of redirected Documents folders. Register it
+# for module auto-loading without removing any existing module search paths.
+$userModulePath = [Environment]::GetEnvironmentVariable('PSModulePath', 'User')
+$updatedModulePath = (@($moduleDirectory) + @($userModulePath -split ';' | Where-Object { $_ -and $_ -ne $moduleDirectory })) -join ';'
+if ($updatedModulePath -cne $userModulePath) {
+    [Environment]::SetEnvironmentVariable('PSModulePath', $updatedModulePath, 'User')
+}
+$env:PSModulePath = (@($moduleDirectory) + @($env:PSModulePath -split ';' | Where-Object { $_ -and $_ -ne $moduleDirectory })) -join ';'
 
 Write-Output "FastFs $($manifest.ModuleVersion) をインストールしました: $destination"

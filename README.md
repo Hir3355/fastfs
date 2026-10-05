@@ -34,6 +34,7 @@ fastfs sed -n '10,20p' .\memo.txt
 
 fastfs rg -n 'pattern' .
 fastfs rg -n -C 3 -g '*.rs' 'pattern' .\crates
+fastfs rg -n 'pattern' .\logs.zst
 fastfs rg -n 'pattern' . | head -c 8000
 ```
 
@@ -42,6 +43,8 @@ fastfs rg -n 'pattern' . | head -c 8000
 `sed` は読み取り専用で、`10p`、`10,20p`、`10,$p` の行範囲表示に対応します。`-n` は推奨表記ですが省略しても同じです。
 
 `rg`の主なオプションは`-n`、`-i`、`-S`、`-F`、`-w`、`-x`、`-C`、`-B`、`-AfterContext`、`-g`、`-m`、`-Hidden`、`-NoIgnore`、`-Follow`、`-Text`、`-FilesWithMatches`、`-Count`です。
+
+`rg`はZstandard圧縮されたテキストを内容から自動判定し、展開しながら検索します。`.zst`以外の拡張子でも追加オプションは不要です。
 
 `head -c` は Unicode 文字数単位で切り詰め、FastFs の上流処理も協調停止します。PowerShell では、後方文脈・件数・ファイル名のみにはそれぞれ `-AfterContext`、`-Count`、`-FilesWithMatches` を使います。
 

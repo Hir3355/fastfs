@@ -57,11 +57,11 @@ try {
     $manifest = Import-PowerShellDataFile -LiteralPath $manifestPath
 
     if ([string]::IsNullOrWhiteSpace($DestinationRoot)) {
-        $documents = [Environment]::GetFolderPath([Environment+SpecialFolder]::MyDocuments)
-        if ([string]::IsNullOrWhiteSpace($documents)) {
-            throw '現在のユーザーのドキュメントディレクトリを取得できませんでした'
+        $userProfile = [Environment]::GetFolderPath([Environment+SpecialFolder]::UserProfile)
+        if ([string]::IsNullOrWhiteSpace($userProfile)) {
+            throw '現在のユーザーのプロファイルディレクトリを取得できませんでした'
         }
-        $moduleRoot = Join-Path $documents 'PowerShell\Modules\FastFs'
+        $moduleRoot = Join-Path $userProfile 'PowerShell\Modules\FastFs'
     } else {
         $moduleRoot = [IO.Path]::GetFullPath($DestinationRoot)
     }
@@ -80,6 +80,14 @@ try {
             throw "配布物に必要なファイルがありません: $name"
         }
     }
+
+    $moduleDirectory = Split-Path -Parent $moduleRoot
+    $userModulePath = [Environment]::GetEnvironmentVariable('PSModulePath', 'User')
+    $updatedModulePath = (@($moduleDirectory) + @($userModulePath -split ';' | Where-Object { $_ -and $_ -ne $moduleDirectory })) -join ';'
+    if ($updatedModulePath -cne $userModulePath) {
+        [Environment]::SetEnvironmentVariable('PSModulePath', $updatedModulePath, 'User')
+    }
+    $env:PSModulePath = (@($moduleDirectory) + @($env:PSModulePath -split ';' | Where-Object { $_ -and $_ -ne $moduleDirectory })) -join ';'
 
     $alreadyInstalled = Test-Path -LiteralPath $destination -PathType Container
     if ($alreadyInstalled) {

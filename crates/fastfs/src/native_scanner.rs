@@ -167,10 +167,40 @@ impl NativeScanner {
 
         let mut source = CancelReader::new(reader, cancelled);
         if !matcher.supports_block_search() {
-            return self.scan_stream_reader(source, matcher, sink, cancelled, result);
+            // Probe without seeking, including readers that return short reads.
+            let mut prefix = [0; 4];
+            let mut len = 0;
+            while len < prefix.len() {
+                match source.read(&mut prefix[len..]) {
+                    Ok(0) => break,
+                    Ok(read) => len += read,
+                    Err(_) if is_cancelled(cancelled) => {
+                        result.cancelled = true;
+                        return Ok(result);
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(error) => return Err(error),
+                }
+            }
+            let input = Cursor::new(&prefix[..len]).chain(source);
+            return if is_zstd(&prefix[..len]) {
+                self.scan_zstd_reader(input, matcher, sink, cancelled, result)
+            } else {
+                self.scan_stream_reader(input, matcher, sink, cancelled, result)
+            };
         }
 
         match self.read_whole_file(&mut source, cancelled)? {
+            WholeFileRead::Zstd => {
+                // Reuse the normal first read for detection: ordinary files do
+                // not pay for an extra allocation, read, or seek. Restore the
+                // reusable buffer even if decoding fails or the sink stops.
+                let replay = std::mem::take(&mut self.file_buffer);
+                let input = Cursor::new(replay.as_slice()).chain(source);
+                let outcome = self.scan_zstd_reader(input, matcher, sink, cancelled, result);
+                self.file_buffer = replay;
+                outcome
+            }
             WholeFileRead::Complete => {
                 let (encoding, bom_len) = detect_encoding(&self.file_buffer);
                 match encoding {
@@ -249,6 +279,32 @@ impl NativeScanner {
                 self.scan_stream_reader(chained, matcher, sink, cancelled, result)
             }
         }
+    }
+
+    fn scan_zstd_reader<R, M, S>(
+        &mut self,
+        reader: R,
+        matcher: &M,
+        sink: &mut S,
+        cancelled: Option<&AtomicBool>,
+        result: ScanResult,
+    ) -> io::Result<ScanResult>
+    where
+        R: Read,
+        M: LineMatcher,
+        S: LineSink,
+    {
+        // Both sides are cancellable, including compressed input consumed by
+        // the decoder before it produces output. Concatenated and skippable
+        // frames are handled by the decoder, without temporary files.
+        let decoder = ZstdReader::new(CancelReader::new(reader, cancelled))?;
+        self.scan_stream_reader(
+            CancelReader::new(decoder, cancelled),
+            matcher,
+            sink,
+            cancelled,
+            result,
+        )
     }
 
     fn scan_stream_reader<R, M, S>(
@@ -381,6 +437,9 @@ impl NativeScanner {
                 return Ok(WholeFileRead::Complete);
             }
             self.file_buffer.truncate(start + read);
+            if start < 4 && is_zstd(&self.file_buffer) {
+                return Ok(WholeFileRead::Zstd);
+            }
             if self.options.binary_detection == BinaryDetection::Quit {
                 if encoding.is_none() && self.file_buffer.len() >= 3 {
                     let (detected, bom_len) = detect_encoding(&self.file_buffer);
@@ -853,7 +912,10 @@ impl NativeScanner {
         S: LineSink,
     {
         let mut reader = reader;
-        let mut state = StreamState::default();
+        let mut state = StreamState {
+            emit_context_breaks: self.options.before_context > 0 || self.options.after_context > 0,
+            ..StreamState::default()
+        };
         self.line_buffer.clear();
         let (has_first, mut line_terminator) =
             match read_utf8_logical_line(&mut reader, &mut self.line_buffer) {
@@ -870,16 +932,6 @@ impl NativeScanner {
 
         let mut line_number = 1_u64;
         loop {
-            self.next_line_buffer.clear();
-            let (has_next, next_line_terminator) =
-                match read_utf8_logical_line(&mut reader, &mut self.next_line_buffer) {
-                    Ok(line) => line,
-                    Err(_error) if is_cancelled(cancelled) => {
-                        result.cancelled = true;
-                        return Ok(result);
-                    }
-                    Err(error) => return Err(error),
-                };
             if self.options.binary_detection == BinaryDetection::Quit
                 && memchr(b'\0', &self.line_buffer).is_some()
             {
@@ -908,6 +960,16 @@ impl NativeScanner {
                 StreamFlow::Continue => {}
                 StreamFlow::Stopped => return Ok(result),
             }
+            self.next_line_buffer.clear();
+            let (has_next, next_line_terminator) =
+                match read_utf8_logical_line(&mut reader, &mut self.next_line_buffer) {
+                    Ok(line) => line,
+                    Err(_error) if is_cancelled(cancelled) => {
+                        result.cancelled = true;
+                        return Ok(result);
+                    }
+                    Err(error) => return Err(error),
+                };
             if !has_next {
                 return Ok(result);
             }
@@ -932,7 +994,10 @@ impl NativeScanner {
         S: LineSink,
     {
         let mut reader = Utf16LineReader::new(reader, endian);
-        let mut state = StreamState::default();
+        let mut state = StreamState {
+            emit_context_breaks: self.options.before_context > 0 || self.options.after_context > 0,
+            ..StreamState::default()
+        };
         self.line_buffer.clear();
         let (has_first, mut line_terminator) = match reader.read_line(&mut self.line_buffer) {
             Ok(line) => line,
@@ -948,16 +1013,6 @@ impl NativeScanner {
 
         let mut line_number = 1_u64;
         loop {
-            self.next_line_buffer.clear();
-            let (has_next, next_line_terminator) =
-                match reader.read_line(&mut self.next_line_buffer) {
-                    Ok(line) => line,
-                    Err(_error) if is_cancelled(cancelled) => {
-                        result.cancelled = true;
-                        return Ok(result);
-                    }
-                    Err(error) => return Err(error),
-                };
             if self.options.binary_detection == BinaryDetection::Quit
                 && memchr(b'\0', &self.line_buffer).is_some()
             {
@@ -986,6 +1041,16 @@ impl NativeScanner {
                 StreamFlow::Continue => {}
                 StreamFlow::Stopped => return Ok(result),
             }
+            self.next_line_buffer.clear();
+            let (has_next, next_line_terminator) =
+                match reader.read_line(&mut self.next_line_buffer) {
+                    Ok(line) => line,
+                    Err(_error) if is_cancelled(cancelled) => {
+                        result.cancelled = true;
+                        return Ok(result);
+                    }
+                    Err(error) => return Err(error),
+                };
             if !has_next {
                 return Ok(result);
             }
@@ -1083,10 +1148,53 @@ fn detect_encoding(bytes: &[u8]) -> (InputEncoding, usize) {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum WholeFileRead {
+    Zstd,
     Complete,
     Binary,
     Cancelled,
     TooLarge,
+}
+
+fn is_zstd(bytes: &[u8]) -> bool {
+    let Some(prefix) = bytes.get(..4) else {
+        return false;
+    };
+    let magic = u32::from_le_bytes(prefix.try_into().unwrap());
+    magic == 0xFD2F_B528 || magic & 0xFFFF_FFF0 == 0x184D_2A50
+}
+
+/// Return output at frame boundaries before looking at the following frame.
+/// This lets a stopped sink avoid decoding (or reporting errors in) the tail.
+struct ZstdReader<R: Read> {
+    decoder: Option<zstd::stream::read::Decoder<'static, BufReader<R>>>,
+}
+
+impl<R: Read> ZstdReader<R> {
+    fn new(reader: R) -> io::Result<Self> {
+        Ok(Self {
+            decoder: Some(zstd::stream::read::Decoder::new(reader)?.single_frame()),
+        })
+    }
+}
+
+impl<R: Read> Read for ZstdReader<R> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        if buffer.is_empty() {
+            return Ok(0);
+        }
+        while let Some(decoder) = self.decoder.as_mut() {
+            let read = decoder.read(buffer)?;
+            if read != 0 {
+                return Ok(read);
+            }
+            let mut input = self.decoder.take().unwrap().finish();
+            if input.fill_buf()?.is_empty() {
+                return Ok(0);
+            }
+            self.decoder = Some(zstd::stream::read::Decoder::with_buffer(input)?.single_frame());
+        }
+        Ok(0)
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1111,6 +1219,7 @@ struct OutputGroup {
 
 #[derive(Default)]
 struct StreamState {
+    emit_context_breaks: bool,
     before: VecDeque<StoredLine>,
     last_emitted_line: Option<u64>,
     after_remaining: usize,
@@ -1312,9 +1421,10 @@ where
         result.cancelled = true;
         return Ok(false);
     }
-    if state
-        .last_emitted_line
-        .is_some_and(|last| line_number > last.saturating_add(1))
+    if state.emit_context_breaks
+        && state
+            .last_emitted_line
+            .is_some_and(|last| line_number > last.saturating_add(1))
         && sink.context_break()? == ScanControl::Stop
     {
         result.stopped = true;
@@ -1619,6 +1729,238 @@ mod tests {
     #[derive(Default)]
     struct RecordingSink {
         events: Vec<Event>,
+    }
+
+    fn compress(bytes: &[u8]) -> Vec<u8> {
+        zstd::stream::encode_all(bytes, 1).unwrap()
+    }
+
+    #[test]
+    fn zstd_matches_plain_text_options_and_encodings() {
+        let matcher = NativeMatcher::build("needle", MatcherOptions::default()).unwrap();
+        let mut utf16 = vec![0xff, 0xfe];
+        for unit in "before\r\nneedle 日本語\r\nafter\nneedle".encode_utf16() {
+            utf16.extend_from_slice(&unit.to_le_bytes());
+        }
+        let inputs: &[&[u8]] = &[
+            b"before\r\nneedle\r\nafter\nneedle",
+            b"\xef\xbb\xbfneedle\ninvalid \xff needle\n",
+            &utf16,
+            b"",
+        ];
+        let options = [
+            ScannerOptions::default(),
+            ScannerOptions {
+                before_context: 1,
+                after_context: 1,
+                ..ScannerOptions::default()
+            },
+            ScannerOptions {
+                mode: ScanMode::Count,
+                ..ScannerOptions::default()
+            },
+            ScannerOptions {
+                mode: ScanMode::FilesWithMatches,
+                ..ScannerOptions::default()
+            },
+            ScannerOptions {
+                max_matches: Some(1),
+                after_context: 1,
+                ..ScannerOptions::default()
+            },
+        ];
+        for input in inputs {
+            for options in options {
+                let mut plain = RecordingSink::default();
+                let mut zipped = RecordingSink::default();
+                let expected = NativeScanner::new(options)
+                    .scan_reader(Cursor::new(input), &matcher, &mut plain, None)
+                    .unwrap();
+                let actual = NativeScanner::new(options)
+                    .scan_reader(Cursor::new(compress(input)), &matcher, &mut zipped, None)
+                    .unwrap();
+                assert_eq!(zipped.events, plain.events);
+                assert_eq!(actual, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn zstd_concatenated_and_skippable_frames() {
+        let mut input = 0x184D_2A5Fu32.to_le_bytes().to_vec();
+        input.extend_from_slice(&3u32.to_le_bytes());
+        input.extend_from_slice(b"tag");
+        input.extend(compress(b"needle one\n"));
+        input.extend(compress(b"needle two\n"));
+        let matcher = CountingNeedle::new("needle");
+        let mut sink = RecordingSink::default();
+        NativeScanner::new(ScannerOptions::default())
+            .scan_reader(Cursor::new(input), &matcher, &mut sink, None)
+            .unwrap();
+        assert_eq!(
+            sink.events,
+            [
+                Event::Match(1, "needle one".into()),
+                Event::Match(2, "needle two".into())
+            ]
+        );
+    }
+
+    #[test]
+    fn zstd_short_reads_and_decompressed_buffer_boundaries() {
+        struct ShortReader(Cursor<Vec<u8>>);
+        impl Read for ShortReader {
+            fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+                let limit = buffer.len().min(1);
+                self.0.read(&mut buffer[..limit])
+            }
+        }
+        impl Seek for ShortReader {
+            fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
+                self.0.seek(position)
+            }
+        }
+        let mut input = vec![b'a'; 65_533];
+        input.extend_from_slice("needle 日本語\r\nneedle final".as_bytes());
+        let compressed = compress(&input);
+        let matcher = NativeMatcher::build("needle", MatcherOptions::default()).unwrap();
+        let mut expected = RecordingSink::default();
+        NativeScanner::default()
+            .scan_reader(Cursor::new(&input), &matcher, &mut expected, None)
+            .unwrap();
+        let mut actual = RecordingSink::default();
+        NativeScanner::default()
+            .scan_reader(
+                ShortReader(Cursor::new(compressed.clone())),
+                &matcher,
+                &mut actual,
+                None,
+            )
+            .unwrap();
+        assert_eq!(actual.events, expected.events);
+        let predicate = LinePredicate(|line: &[u8]| line.windows(6).any(|part| part == b"needle"));
+        let mut actual = RecordingSink::default();
+        NativeScanner::default()
+            .scan_reader(
+                ShortReader(Cursor::new(compressed)),
+                &predicate,
+                &mut actual,
+                None,
+            )
+            .unwrap();
+        assert_eq!(actual.events, expected.events);
+    }
+
+    #[test]
+    fn zstd_regex_anchors_preserve_file_and_line_boundaries() {
+        let input = b"needle first\r\nneedle middle\nneedle last";
+        for pattern in [
+            r"\Aneedle",
+            r"last\z",
+            r"^needle.*$",
+            r"needle\r$",
+            r"first|last",
+        ] {
+            let matcher = NativeMatcher::build(pattern, MatcherOptions::default()).unwrap();
+            let mut expected = RecordingSink::default();
+            NativeScanner::default()
+                .scan_reader(Cursor::new(input), &matcher, &mut expected, None)
+                .unwrap();
+            let mut actual = RecordingSink::default();
+            NativeScanner::default()
+                .scan_reader(Cursor::new(compress(input)), &matcher, &mut actual, None)
+                .unwrap();
+            assert_eq!(actual.events, expected.events, "{pattern}");
+        }
+    }
+
+    #[test]
+    fn zstd_binary_and_text_modes_use_decompressed_bytes() {
+        let input = compress(b"needle\0data\n");
+        let matcher = CountingNeedle::new("needle");
+        let mut sink = RecordingSink::default();
+        let result = NativeScanner::new(ScannerOptions::default())
+            .scan_reader(Cursor::new(&input), &matcher, &mut sink, None)
+            .unwrap();
+        assert!(result.binary);
+        assert!(sink.events.is_empty());
+        let result = NativeScanner::new(ScannerOptions {
+            binary_detection: BinaryDetection::Text,
+            ..ScannerOptions::default()
+        })
+        .scan_reader(Cursor::new(input), &matcher, &mut sink, None)
+        .unwrap();
+        assert_eq!(result.match_count, 1);
+    }
+
+    #[test]
+    fn zstd_damage_is_an_error_and_scanner_can_be_reused() {
+        let matcher = CountingNeedle::new("needle");
+        let mut scanner = NativeScanner::new(ScannerOptions::default());
+        let mut sink = RecordingSink::default();
+        let good = compress(b"needle\n");
+        for bad in [&good[..good.len() - 1], b"\x28\xb5\x2f\xfdgarbage"] {
+            assert!(
+                scanner
+                    .scan_reader(Cursor::new(bad), &matcher, &mut sink, None)
+                    .is_err()
+            );
+        }
+        sink.events.clear();
+        scanner
+            .scan_reader(Cursor::new(b"needle plain\n"), &matcher, &mut sink, None)
+            .unwrap();
+        assert_eq!(sink.events, [Event::Match(1, "needle plain".into())]);
+    }
+
+    #[test]
+    fn zstd_stream_matcher_and_sink_stop_without_decoding_tail() {
+        let mut input = compress(b"needle\n");
+        // A corrupt following frame must not be read after the sink stops.
+        input.extend_from_slice(b"\x28\xb5\x2f\xfdgarbage");
+        let matcher = LinePredicate(|line: &[u8]| line.starts_with(b"needle"));
+        let mut sink = StopOnMatchSink::default();
+        NativeScanner::new(ScannerOptions::default())
+            .scan_reader(Cursor::new(input), &matcher, &mut sink, None)
+            .unwrap();
+        assert_eq!(sink.matched, 1);
+    }
+
+    #[test]
+    fn zstd_cancellation_during_compressed_read_is_not_an_error() {
+        struct CancellingReader<'a> {
+            input: Cursor<Vec<u8>>,
+            flag: &'a AtomicBool,
+        }
+        impl Read for CancellingReader<'_> {
+            fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+                let limit = buffer.len().min(4);
+                let read = self.input.read(&mut buffer[..limit])?;
+                self.flag.store(true, Ordering::Relaxed);
+                Ok(read)
+            }
+        }
+        impl Seek for CancellingReader<'_> {
+            fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
+                self.input.seek(position)
+            }
+        }
+        let flag = AtomicBool::new(false);
+        let reader = CancellingReader {
+            input: Cursor::new(compress(b"needle\n")),
+            flag: &flag,
+        };
+        let mut sink = RecordingSink::default();
+        let result = NativeScanner::new(ScannerOptions::default())
+            .scan_reader(
+                reader,
+                &CountingNeedle::new("needle"),
+                &mut sink,
+                Some(&flag),
+            )
+            .unwrap();
+        assert!(result.cancelled);
+        assert!(sink.events.is_empty());
     }
 
     #[derive(Debug, Eq, PartialEq)]

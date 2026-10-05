@@ -2,13 +2,13 @@
 param()
 
 $ErrorActionPreference = 'Stop'
-$documents = [Environment]::GetFolderPath([Environment+SpecialFolder]::MyDocuments)
-if ([string]::IsNullOrWhiteSpace($documents)) {
-    throw '現在のユーザーのドキュメントディレクトリを取得できませんでした'
+$userProfile = [Environment]::GetFolderPath([Environment+SpecialFolder]::UserProfile)
+if ([string]::IsNullOrWhiteSpace($userProfile)) {
+    throw '現在のユーザーのプロファイルディレクトリを取得できませんでした'
 }
 
 $moduleRoot = [IO.Path]::GetFullPath(
-    (Join-Path $documents 'PowerShell\Modules\FastFs'))
+    (Join-Path $userProfile 'PowerShell\Modules\FastFs'))
 if (-not (Test-Path -LiteralPath $moduleRoot -PathType Container)) {
     Write-Output "FastFs はインストールされていません: $moduleRoot"
     return

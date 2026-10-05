@@ -13,6 +13,7 @@ memchr = "2.7"
 num_cpus = "1.17"
 regex-automata = "0.4"
 regex-syntax = "0.8"
+zstd = { version = "0.13.3", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [

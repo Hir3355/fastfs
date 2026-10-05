@@ -432,4 +432,43 @@ if ($asciiCombiningPrefix -cne $asciiCombining.Substring(0, 8002)) {
     throw 'ASCII prefix optimization split a combining character'
 }
 
+$zstdRoot = Join-Path $fixtureRoot 'zstd'
+[IO.Directory]::CreateDirectory($zstdRoot) | Out-Null
+# A valid Zstandard single-segment frame with one raw block; no external
+# compressor is required for the PowerShell integration test.
+$zstdText = [Text.Encoding]::UTF8.GetBytes("before`nNeedle one`nbetween`nNeedle two`nafter`n")
+$blockHeader = ($zstdText.Length -shl 3) -bor 1
+$zstdBytes = [byte[]]@(0x28, 0xb5, 0x2f, 0xfd, 0x20, $zstdText.Length,
+    ($blockHeader -band 255), (($blockHeader -shr 8) -band 255), 0) + $zstdText
+$zstdPath = Join-Path $zstdRoot 'sample.zst'
+$zstdOtherPath = Join-Path $zstdRoot 'sample.data'
+[IO.File]::WriteAllBytes($zstdPath, $zstdBytes)
+[IO.File]::WriteAllBytes($zstdOtherPath, $zstdBytes)
+[IO.File]::WriteAllText((Join-Path $zstdRoot 'plain.zst'), "Needle plain`n")
+$zstdMatches = [string[]]@(fastfs rg -n -C 1 'Needle' $zstdPath)
+if (-not [Linq.Enumerable]::SequenceEqual($zstdMatches, $expectedSearchMatches)) {
+    throw 'rg のZstandard検索の行番号・文脈が不正です'
+}
+$zstdPiped = [string[]]@($zstdOtherPath | fastfs rg -n 'Needle')
+if ($zstdPiped.Count -ne 2 -or $zstdPiped[0] -ne '2:Needle one') {
+    throw 'rg の拡張子非依存のZstandard自動判定・パイプラインが不正です'
+}
+$zstdCounts = @(fastfs rg -Count 'Needle' $zstdRoot)
+if ($zstdCounts.Count -ne 3 -or @(fastfs rg -FilesWithMatches 'Needle' $zstdRoot).Count -ne 3) {
+    throw 'rg の通常・Zstandard混在ディレクトリ検索が不正です'
+}
+$zstdLimit = @(fastfs rg -n -m 1 'Needle' $zstdPath)
+$zstdHead = @(fastfs rg -n 'Needle' $zstdPath | head 1)
+if ($zstdLimit.Count -ne 1 -or $zstdHead.Count -ne 1) {
+    throw 'rg のZstandard検索の途中停止が不正です'
+}
+$zstdBadPath = Join-Path $zstdRoot 'broken.zst'
+[IO.File]::WriteAllBytes($zstdBadPath, [byte[]]@(0x28, 0xb5, 0x2f, 0xfd, 0xff))
+$zstdErrors = @()
+$null = @(fastfs rg 'Needle' $zstdBadPath $zstdPath `
+    -ErrorAction SilentlyContinue -ErrorVariable +zstdErrors)
+if ($zstdErrors.Count -ne 1 -or $zstdErrors[0] -isnot [Management.Automation.ErrorRecord]) {
+    throw 'rg のZstandard破損データが ErrorRecord へ正しく変換されませんでした'
+}
+
 Write-Output 'FastFs のスモークテストに成功しました'
