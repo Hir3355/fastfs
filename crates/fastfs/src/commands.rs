@@ -5,7 +5,9 @@ use std::fs::{self, DirEntry, File, FileTimes, FileType, OpenOptions};
 use std::io::{self, BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, mpsc};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+mod find_prefetch;
 
 pub(crate) fn ls(args: &[String], emitter: &mut Emitter) {
     let mut show_all = false;
@@ -650,7 +652,7 @@ fn find_root(
 
     struct FindFrame {
         path: PathBuf,
-        entries: fs::ReadDir,
+        entries: find_prefetch::Entries,
     }
 
     let entries = match fs::read_dir(root) {
@@ -662,20 +664,35 @@ fn find_root(
     };
     let mut stack = vec![FindFrame {
         path: root.to_path_buf(),
-        entries,
+        entries: find_prefetch::Entries::plain(entries),
     }];
+    // One bounded set of read-ahead workers per walk, joined even on 'head'.
+    let mut prefetch = find_prefetch::Pool::default();
+    // A rare match must reach a downstream 'head' even if it would take
+    // seconds to fill the next entry batch. Amortize clock reads in dense trees.
+    let mut visited = 0_u32;
+    let mut last_flush = Instant::now();
     while !stack.is_empty() {
         if emitter.is_stopped() {
             return;
         }
-        let next = stack.last_mut().and_then(|frame| frame.entries.next());
+        visited = visited.wrapping_add(1);
+        if visited & 63 == 0 && last_flush.elapsed().as_millis() >= 2 {
+            if !emitter.flush_entries() {
+                return;
+            }
+            last_flush = Instant::now();
+        }
+        let next = stack
+            .last_mut()
+            .and_then(|frame| frame.entries.next(&mut prefetch));
         let Some(next) = next else {
             stack.pop();
             continue;
         };
-        let entry = match next {
-            Ok(entry) => entry,
-            Err(error) => {
+        let (entry, opened) = match next {
+            (Ok(entry), opened) => (entry, opened),
+            (Err(error), _) => {
                 let directory = &stack.last().expect("find stack is not empty").path;
                 emit_io_error("WalkFailed", directory, error, emitter);
                 continue;
@@ -713,8 +730,11 @@ fn find_root(
         }
 
         if descend {
-            match fs::read_dir(&path) {
-                Ok(entries) => stack.push(FindFrame { path, entries }),
+            match opened.unwrap_or_else(|| fs::read_dir(&path)) {
+                Ok(entries) => stack.push(FindFrame {
+                    path,
+                    entries: find_prefetch::Entries::plain(entries),
+                }),
                 Err(error) => emit_io_error("WalkFailed", &path, error, emitter),
             }
         }
@@ -824,6 +844,7 @@ enum WildcardPattern {
     Exact(String),
     Prefix(String),
     Suffix(String),
+    Contains(Box<memchr::memmem::Finder<'static>>),
     General {
         ascii: Option<Vec<u8>>,
         characters: Vec<char>,
@@ -848,6 +869,10 @@ impl WildcardPattern {
         {
             return Self::Suffix(suffix.to_owned());
         }
+        let literal = pattern.trim_matches('*');
+        if pattern.starts_with('*') && pattern.ends_with('*') && !literal.contains(['*', '?']) {
+            return Self::Contains(Box::new(memchr::memmem::Finder::new(literal).into_owned()));
+        }
         Self::General {
             ascii: pattern.is_ascii().then(|| pattern.as_bytes().to_vec()),
             characters: pattern.chars().collect(),
@@ -860,6 +885,7 @@ impl WildcardPattern {
             Self::Exact(pattern) => value == pattern,
             Self::Prefix(prefix) => value.starts_with(prefix),
             Self::Suffix(suffix) => value.ends_with(suffix),
+            Self::Contains(finder) => finder.find(value.as_bytes()).is_some(),
             Self::General { ascii, characters } => {
                 if let Some(pattern) = ascii
                     && value.is_ascii()

@@ -71,6 +71,7 @@ impl Default for EncodedTextBatch {
 }
 
 pub(crate) struct Emitter {
+    pub(crate) search_matched: bool,
     callback: EventCallback,
     context: *mut c_void,
     entry_buffer: Vec<u8>,
@@ -91,6 +92,7 @@ impl Emitter {
         cancellation: Option<Arc<AtomicBool>>,
     ) -> Self {
         Self {
+            search_matched: false,
             callback,
             context,
             entry_buffer: Vec::new(),
@@ -228,6 +230,21 @@ impl Emitter {
         self.flush_pending();
     }
 
+    pub(crate) fn search_status(&mut self) {
+        if self.flush_pending() {
+            let status = if self.error_count > 0 {
+                2u32
+            } else if self.search_matched {
+                0
+            } else {
+                1
+            };
+            let mut data = vec![5u8];
+            data.extend_from_slice(&status.to_le_bytes());
+            self.emit(&data);
+        }
+    }
+
     pub(crate) fn cancellation(&self) -> Option<Arc<AtomicBool>> {
         self.cancellation.as_ref().map(Arc::clone)
     }
@@ -248,7 +265,7 @@ impl Emitter {
         self.flush_entries() && self.flush_text()
     }
 
-    fn flush_entries(&mut self) -> bool {
+    pub(crate) fn flush_entries(&mut self) -> bool {
         if self.is_stopped() {
             return false;
         }

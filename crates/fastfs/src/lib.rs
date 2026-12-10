@@ -1,11 +1,20 @@
+mod advanced_search;
 mod cancellation;
+mod cli;
+mod mcp;
+#[cfg(windows)]
+pub mod resident;
+pub use cli::run_cli;
 mod commands;
+mod compression;
 mod native_matcher;
 mod native_scanner;
 mod native_walker;
 mod search;
+mod search_args;
 mod search_cache;
 mod search_platform;
+mod text_search_ffi;
 mod wire;
 
 use std::ffi::{c_char, c_void};
@@ -47,21 +56,7 @@ fn execute(
         }
     };
 
-    match request.command.as_str() {
-        "ls" => commands::ls(&request.args, &mut emitter),
-        "touch" => commands::touch(&request.args, &mut emitter),
-        "find" => commands::find(&request.args, &mut emitter),
-        "cat" => commands::cat(&request.args, &mut emitter),
-        "sed" => commands::sed(&request.args, &mut emitter),
-        "rg" => search::rg(&request.args, &mut emitter),
-        command => emitter.error(
-            "UnknownCommand",
-            "InvalidArgument",
-            format!("未対応のコマンドです: {command}"),
-            None,
-        ),
-    }
-
+    dispatch(&request.command, &request.args, &mut emitter);
     emitter.finish();
 
     if emitter.stopped {
@@ -70,6 +65,31 @@ fn execute(
         1
     } else {
         0
+    }
+}
+
+fn dispatch(command: &str, args: &[String], emitter: &mut Emitter) {
+    match command {
+        "ls" => commands::ls(args, emitter),
+        "touch" => commands::touch(args, emitter),
+        "find" => commands::find(args, emitter),
+        "cat" => commands::cat(args, emitter),
+        "sed" => commands::sed(args, emitter),
+        "rg" => {
+            let args = search_args::normalize(args);
+            if search_args::extended(&args) {
+                advanced_search::run(&args, emitter);
+            } else {
+                search::rg(&args, emitter);
+            }
+            emitter.search_status();
+        }
+        command => emitter.error(
+            "UnknownCommand",
+            "InvalidArgument",
+            format!("未対応のコマンドです: {command}"),
+            None,
+        ),
     }
 }
 
@@ -210,7 +230,7 @@ static VERSION: &[u8] = concat!(env!("CARGO_PKG_VERSION"), "\0").as_bytes();
 
 #[unsafe(no_mangle)]
 pub extern "system" fn fastfs_abi_version() -> u32 {
-    3
+    4
 }
 
 #[unsafe(no_mangle)]

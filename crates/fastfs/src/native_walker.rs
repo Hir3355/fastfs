@@ -1769,7 +1769,7 @@ fn folded_bytes_equal(expected: &[u8], actual: &[u8]) -> bool {
 /// Small matcher for the glob subset used by Git ignores and FastFs `-g`:
 /// `*`, `?`, `**`, character classes and backslash escaping. Common literal
 /// and one-star patterns take allocation-free fast paths in `CompiledGlob`.
-fn glob_matches(pattern: &str, text: &str) -> bool {
+pub(crate) fn glob_matches(pattern: &str, text: &str) -> bool {
     let pattern = pattern.as_bytes();
     let text = text.as_bytes();
     let mut memo = HashMap::new();

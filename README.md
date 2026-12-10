@@ -25,6 +25,26 @@ pwsh -NoProfile -File .\uninstall.ps1
 
 ## 使用例
 
+PowerShell モジュールとは別に、単体で動く Windows x64 版 `fastfs.exe` もあります。
+ソースからビルドすると `dist\FastFs\fastfs.exe` に生成されます。インストール後は次のように cmd.exe から直接呼べます（PATH は変更しません）。
+
+```bat
+"%USERPROFILE%\PowerShell\Modules\FastFs\bin\fastfs.exe" rg -n "pattern" .
+```
+
+Codex の Windows 環境では、単独の読み取りや検索に `exec_command` の `shell` として `cmd.exe` を指定すれば、PowerShell を起動せずに実行できます。
+cmd.exe では引数に二重引用符を使います。EXE の出力は UTF-8 のテキストで、`ls`・`find`・`touch` はパスを1行ずつ返します。PowerShell オブジェクトや `head -c` を使う場合は、従来どおり以下のモジュールを使ってください。
+Codex の `exec_command → cmd.exe` で引用符が余分にエスケープされる環境では、サブコマンドの前に `--codex-cmd` を付けます。通常の cmd.exe や PowerShell からの起動では不要です。
+
+Windows サインイン時から常駐させる場合は、ビルド後に `.\startup.ps1 Install` を実行します。
+現在のユーザーの `%LOCALAPPDATA%\FastFs\Startup` にインストールし、すぐに起動します。以後は Windows が起動するため Codex 側で起動する必要はありません。MCP やネットワークは使いません。
+ファイル読み取り専用の常駐経路は `fastfs.exe --resident rg -n pattern .`（Codex の引用符対応は `--codex-cmd --resident`）です。EXE はローカルの名前付きパイプで要求し、常駐側が順番に実行します。検索対象はファイルで、パイプ入力の検索や `touch` には従来の単発モードを使います。
+`.\startup.ps1 Status` で登録と起動状態を確認でき、`.\startup.ps1 Uninstall` で常駐アプリだけを停止・削除できます。
+
+```bat
+dist\FastFs\fastfs.exe --codex-cmd rg -n "fn execute" "source files\main.rs"
+```
+
 ```powershell
 fastfs ls . -R
 fastfs touch .\memo.txt
@@ -35,6 +55,7 @@ fastfs sed -n '10,20p' .\memo.txt
 fastfs rg -n 'pattern' .
 fastfs rg -n -C 3 -g '*.rs' 'pattern' .\crates
 fastfs rg -n 'pattern' .\logs.zst
+command --help | fastfs rg 'pattern'
 fastfs rg -n 'pattern' . | head -c 8000
 ```
 
@@ -42,13 +63,32 @@ fastfs rg -n 'pattern' . | head -c 8000
 
 `sed` は読み取り専用で、`10p`、`10,20p`、`10,$p` の行範囲表示に対応します。`-n` は推奨表記ですが省略しても同じです。
 
-`rg`の主なオプションは`-n`、`-i`、`-S`、`-F`、`-w`、`-x`、`-C`、`-B`、`-AfterContext`、`-g`、`-m`、`-Hidden`、`-NoIgnore`、`-Follow`、`-Text`、`-FilesWithMatches`、`-Count`です。
+`rg`の基本オプションは`-n`、`-i`、`-S`、`-F`、`-w`、`-x`、`-A`、`-B`、`-C`、`-g`、`-m`、`-a`、`-c`、`-l`、`--hidden`、`--no-ignore`、`--follow`です。
 
-`rg`はZstandard圧縮されたテキストを内容から自動判定し、展開しながら検索します。`.zst`以外の拡張子でも追加オプションは不要です。
+`rg`はgzip・xz・bzip2・lz4・Zstandardを内容から自動判定し、展開しながら検索します。BrotliとLZMAは`.br`・`.lzma`の拡張子で判定します。外部の展開コマンドや追加オプションは不要です。
 
-`head -c` は Unicode 文字数単位で切り詰め、FastFs の上流処理も協調停止します。PowerShell では、後方文脈・件数・ファイル名のみにはそれぞれ `-AfterContext`、`-Count`、`-FilesWithMatches` を使います。
+`rg`へのパイプ入力は、文字列なら検索対象のテキスト、`fastfs find`などが返すファイルオブジェクトなら検索対象のパスとして扱います。文字列のパスは引数で指定してください。明示的にパス引数を指定した場合はそのパスを検索し、`-`を含めるとパイプのテキストも検索します。`-f -`はパイプの各行を検索パターンとして読み込みます。
+
+`rg`の短縮オプションは大小文字を区別します。`-A`は後方文脈、`-C`は前後文脈、`-c`は一致行数、`-l`は一致ファイル名です。従来の`-AfterContext`・`-Count`・`-FilesWithMatches`も使えます。
+
+`-v`・`-o`、複数の`-e`・`-f`、`-U`、PCRE2の`-P`、`--json`・`--replace`、`--files`・`-t`・`-T`、`--count-matches`・`--files-without-match`・`-q`、`--encoding`に対応します。`--replace`は出力だけを変更し、ファイルは書き換えません。組み込みのファイル種類は`--type-list`で確認でき、`--type-add 'TYPE:GLOB'`で追加できます。
+
+検索の`$LASTEXITCODE`は、一致ありが0、一致なしが1、エラーが2です。`RIPGREP_CONFIG_PATH`は読み込みません。
+
+`head -c` は Unicode 文字数単位で切り詰め、FastFs の上流処理も協調停止します。
 
 ## コーディングエージェントで使う場合
+
+MCP クライアントからは、単体版の `fastfs.exe mcp` を [stdio サーバー](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports#stdio)として使えます。
+ソースからビルドした版を Codex に登録する例です。
+
+```powershell
+codex mcp add fastfs -- (Resolve-Path '.\dist\FastFs\fastfs.exe').Path mcp
+```
+
+クライアントが起動した一つのプロセスで `ls`、`find`、`cat`、`sed`、`rg` を実行します。スタートアップ登録は不要です。
+たとえば MCP の `find` に `{"path":".","name":"*sqlite*","limit":50}` を渡すと、最大 50 件のパスを返します。
+MCP が扱うのはローカルのファイルとディレクトリです。読み取り専用ですが、ワークスペースに閉じたサンドボックスではありません。ファイルのアクセス権は MCP サーバーの実行ユーザーに従い、相対パスはサーバーの作業ディレクトリが基準です。
 
 FastFs の利用規則は、必要なときだけ呼び出すスキルではなく、リポジトリで常時参照される `AGENTS.md` または `CLAUDE.md` に書くことを推奨します。
 Codex などでは `AGENTS.md`、Claude Code では `CLAUDE.md` に、次のような指示を追加します。

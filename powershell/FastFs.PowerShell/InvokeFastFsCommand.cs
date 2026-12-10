@@ -5,11 +5,17 @@ using System.Text;
 
 namespace FastFs.PowerShell;
 
-[Cmdlet(VerbsLifecycle.Invoke, "FastFs")]
-[Alias("fastfs")]
+[Cmdlet(VerbsLifecycle.Invoke, "FastFs", DefaultParameterSetName = "Normal")]
 [OutputType(typeof(FastFsEntry), typeof(string))]
-public sealed class InvokeFastFsCommand : PSCmdlet
+public sealed class InvokeFastFsCommand : PSCmdlet, IDisposable
 {
+    private NativeMethods.FastFsTextSearchHandle? _textSearch;
+    private NativeMethods.FastFsCancellationHandle? _textCancellation;
+    private NativeMethods.EventCallback? _textCallback;
+    private bool _textSearchInitialized;
+    private bool _textInputMode;
+    private bool _ignorePipelineText;
+    private bool _textFinished;
     private List<string>? _pipelineOperands;
     private Exception? _callbackException;
     private int _reportedErrorCount;
@@ -18,9 +24,29 @@ public sealed class InvokeFastFsCommand : PSCmdlet
     private readonly object _cancellationLock = new();
     private NativeMethods.FastFsCancellationHandle? _cancellation;
 
-    [Parameter(Mandatory = true, Position = 0)]
+    [Parameter(Mandatory = true, Position = 0, ParameterSetName = "Normal")]
     [ValidateSet("ls", "touch", "find", "cat", "sed", "rg")]
     public string Command { get; set; } = string.Empty;
+
+    [Parameter(Mandatory = true, ParameterSetName = "Raw")]
+    public string[]? RawArguments { get; set; }
+
+    [Parameter]
+    public FastFsErrorVariable? ProxyErrorVariable { get; set; }
+
+    protected override void BeginProcessing()
+    {
+        if (RawArguments is null) return;
+        if (RawArguments.Length == 0) throw new ArgumentException("fastfs requires a command");
+        Command = NormalizeCommand(RawArguments[0]);
+        Operand = RawArguments[1..];
+        if (Command != "rg")
+        {
+            Operand = Operand.Select(value => value switch {
+                "-Name" => "-name", "-Type" => "-type", "-All" => "-a",
+                "-Recursive" => "-R", _ => value }).ToArray();
+        }
+    }
 
     [Parameter(Position = 1, ValueFromRemainingArguments = true)]
     public string[] Operand { get; set; } = [];
@@ -118,6 +144,45 @@ public sealed class InvokeFastFsCommand : PSCmdlet
             return;
         }
 
+        if (NormalizeCommand(Command) == "rg")
+        {
+            if (InputObject.BaseObject is FileSystemInfo or FastFsEntry)
+            {
+                if (_textInputMode)
+                {
+                    Dispose();
+                    ThrowTerminatingError(new ErrorRecord(new ArgumentException(
+                        "rg のパイプ入力にテキストとファイルオブジェクトを混在させることはできません"),
+                        "FastFs.MixedPipelineInput", ErrorCategory.InvalidArgument, InputObject));
+                }
+            }
+            else
+            {
+                if (_pipelineOperands is not null)
+                {
+                    ThrowTerminatingError(new ErrorRecord(new ArgumentException(
+                        "rg のパイプ入力にテキストとファイルオブジェクトを混在させることはできません"),
+                        "FastFs.MixedPipelineInput", ErrorCategory.InvalidArgument, InputObject));
+                }
+                try
+                {
+                    InitializeTextSearch();
+                    if (!_ignorePipelineText && !_textFinished && _textSearch is not null)
+                    {
+                        var text = LanguagePrimitives.ConvertTo<string>(InputObject);
+                        var length = Encoding.UTF8.GetByteCount(text);
+                        var bytes = GC.AllocateUninitializedArray<byte>(checked(length + 1));
+                        Encoding.UTF8.GetBytes(text.AsSpan(), bytes.AsSpan(0, length));
+                        bytes[length] = (byte)'\n';
+                        CheckTextResult(NativeMethods.PushTextSearch(_textSearch, bytes,
+                            (UIntPtr)bytes.Length, 0, _textCallback!, IntPtr.Zero));
+                    }
+                }
+                catch { Dispose(); throw; }
+                return;
+            }
+        }
+
         var value = InputObject.BaseObject switch
         {
             FileSystemInfo fileSystemInfo => fileSystemInfo.FullName,
@@ -133,6 +198,24 @@ public sealed class InvokeFastFsCommand : PSCmdlet
     protected override void EndProcessing()
     {
         var command = NormalizeCommand(Command);
+        if (command == "rg" && (_textInputMode || _ignorePipelineText || MyInvocation.ExpectingInput)
+            && _pipelineOperands is null)
+        {
+            try
+            {
+                InitializeTextSearch();
+                if (_textInputMode)
+                {
+                    if (_textSearch is not null && !_producerState.LimitReached)
+                    {
+                        CheckTextResult(NativeMethods.PushTextSearch(_textSearch, [], UIntPtr.Zero,
+                            1, _textCallback!, IntPtr.Zero));
+                    }
+                    return;
+                }
+            }
+            finally { Dispose(); }
+        }
         var args = new List<string>(Operand.Length + (_pipelineOperands?.Count ?? 0) + 20);
         AppendOptions(command, args);
         args.AddRange(Operand);
@@ -203,6 +286,62 @@ public sealed class InvokeFastFsCommand : PSCmdlet
                 _cancellation.Cancel();
             }
         }
+    }
+
+    private void InitializeTextSearch()
+    {
+        if (_textSearchInitialized) return;
+        _textSearchInitialized = true;
+        _textInputMode = true;
+        var args = new List<string>(Operand.Length + 20);
+        AppendOptions("rg", args);
+        args.AddRange(Operand);
+        var request = BuildRequest("rg", args);
+        _textCallback = new NativeMethods.EventCallback(ReceiveEvent);
+        _textCancellation = NativeMethods.CreateCancellation();
+        lock (_cancellationLock)
+        {
+            _cancellation = _textCancellation;
+            if (Volatile.Read(ref _stopRequested) != 0) _textCancellation.Cancel();
+        }
+        var result = NativeMethods.CreateTextSearch(request, _textCallback,
+            _textCancellation, out var search);
+        if (result == 0) _textSearch = search;
+        else search.Dispose();
+        if (result == 10)
+        {
+            // Like rg, explicit file operands take precedence over stdin.
+            _textInputMode = false;
+            _ignorePipelineText = true;
+            Dispose();
+            return;
+        }
+        CheckTextResult(result);
+    }
+
+    private void CheckTextResult(int result)
+    {
+        if (_callbackException is not null)
+            ExceptionDispatchInfo.Capture(_callbackException).Throw();
+        if (result == 0) return;
+        _textFinished = true;
+        if (result == 11 || (result == 1 && _reportedErrorCount > 0) ||
+            (result == 130 && (_producerState.LimitReached || Volatile.Read(ref _stopRequested) != 0))) return;
+        ThrowTerminatingError(new ErrorRecord(new InvalidOperationException(
+            $"fastfs.dll のテキスト検索に失敗しました。終了コード: {result}"),
+            "FastFs.NativeExecutionFailed", ErrorCategory.NotSpecified, Command));
+    }
+
+    public void Dispose()
+    {
+        lock (_cancellationLock)
+        {
+            if (ReferenceEquals(_cancellation, _textCancellation)) _cancellation = null;
+        }
+        _textSearch?.Dispose();
+        _textSearch = null;
+        _textCancellation?.Dispose();
+        _textCancellation = null;
     }
 
     private static string NormalizeCommand(string command) => command switch
@@ -357,6 +496,7 @@ public sealed class InvokeFastFsCommand : PSCmdlet
                 1 => ReadEntryBatch(ref reader),
                 2 => ReadTextBatch(ref reader),
                 3 => ReadNativeError(ref reader),
+                5 => ReadSearchStatus(ref reader),
                 _ => throw new InvalidDataException("fastfs.dll から不明なイベントを受信しました")
             };
             if (!fullyRead)
@@ -442,6 +582,7 @@ public sealed class InvokeFastFsCommand : PSCmdlet
     private bool ReadNativeError(ref WireReader reader)
     {
         _reportedErrorCount++;
+        if (NormalizeCommand(Command) == "rg") SessionState.PSVariable.Set("global:LASTEXITCODE", 2);
         var code = reader.ReadString();
         var categoryName = reader.ReadString();
         var message = reader.ReadString();
@@ -450,17 +591,25 @@ public sealed class InvokeFastFsCommand : PSCmdlet
         var previous = FastFsHeadCoordinator.EnterNativeProducer(_producerState);
         try
         {
-            WriteError(new ErrorRecord(
+            var record = new ErrorRecord(
                 exception,
                 $"FastFs.{code}",
                 ParseCategory(categoryName),
-                path));
+                path);
+            ProxyErrorVariable?.Add(record);
+            WriteError(record);
         }
         finally
         {
             FastFsHeadCoordinator.ExitNativeProducer(previous);
         }
         return !_producerState.LimitReached;
+    }
+
+    private bool ReadSearchStatus(ref WireReader reader)
+    {
+        SessionState.PSVariable.Set("global:LASTEXITCODE", (int)reader.ReadUInt32());
+        return true;
     }
 
     private static ErrorCategory ParseCategory(string? category) => category switch

@@ -1,0 +1,3 @@
+[env]
+# Ship PCRE2 inside fastfs.dll even if pkg-config finds a system installation.
+PCRE2_SYS_STATIC = { value = "1", force = true }

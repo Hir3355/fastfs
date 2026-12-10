@@ -1,7 +1,7 @@
 use crate::native_matcher::{MatcherError, MatcherOptions, NativeMatcher};
 use crate::native_scanner::{
-    BinaryDetection, LineSink, NativeScanner, ScanControl, ScanLine, ScanMode, ScanResult,
-    ScannerOptions,
+    BinaryDetection, LineSink, NativeScanner, PipelineScanner, ScanControl, ScanLine, ScanMode,
+    ScanResult, ScannerOptions,
 };
 use crate::native_walker::{NativeWalkOptions, NativeWalker, WalkControl, WalkError};
 use crate::search_cache::{
@@ -46,6 +46,69 @@ struct SearchRequest {
     pattern: String,
     roots: Vec<PathBuf>,
     options: SearchOptions,
+    explicit_roots: bool,
+}
+
+pub(crate) struct TextSearch {
+    matcher: NativeMatcher,
+    scanner: PipelineScanner,
+    options: SearchOptions,
+}
+
+impl TextSearch {
+    pub(crate) fn new(args: &[String], emitter: &mut Emitter) -> Result<Option<Self>, ()> {
+        let request = parse_request(args).map_err(|(code, message, target)| {
+            emitter.error(code, "InvalidArgument", message, target);
+        })?;
+        if request.explicit_roots {
+            return Ok(None);
+        }
+        let matcher = build_matcher(&request.options, &request.pattern).map_err(|error| {
+            emitter.error(
+                "InvalidPattern",
+                "InvalidArgument",
+                format!("rg の正規表現が不正です: {error}"),
+                Some(request.pattern),
+            );
+        })?;
+        Ok(Some(Self {
+            matcher,
+            scanner: PipelineScanner::new(scanner_options(&request.options)),
+            options: request.options,
+        }))
+    }
+
+    pub(crate) fn push(&mut self, bytes: &[u8], emitter: &mut Emitter) {
+        let cancellation = emitter.cancellation();
+        let mut sink = FastFsSearchSink {
+            emitter,
+            path: Path::new("<stdin>"),
+            include_path: false,
+            line_number: self.options.line_number,
+            files_with_matches: self.options.files_with_matches,
+            count_only: self.options.count,
+        };
+        if let Err(error) =
+            self.scanner
+                .push(bytes, &self.matcher, &mut sink, cancellation.as_deref())
+        {
+            self.scanner.finished = true;
+            sink.emitter
+                .error("SearchFailed", "ReadError", error.to_string(), None);
+        }
+        sink.emitter.search_matched |= self.scanner.result.match_count > 0;
+    }
+
+    pub(crate) fn finish(&mut self, emitter: &mut Emitter) {
+        if self.options.count && !emitter.is_stopped() {
+            emitter.text(&self.scanner.result.match_count.to_string());
+        }
+        self.scanner.finished = true;
+    }
+
+    pub(crate) fn is_finished(&self) -> bool {
+        self.scanner.finished
+    }
 }
 
 pub(crate) fn rg(args: &[String], emitter: &mut Emitter) {
@@ -276,7 +339,11 @@ fn choose_thread_count(logical: usize, physical: usize, fast_storage: bool) -> u
 }
 
 fn build_scanner(options: &SearchOptions) -> NativeScanner {
-    NativeScanner::new(ScannerOptions {
+    NativeScanner::new(scanner_options(options))
+}
+
+fn scanner_options(options: &SearchOptions) -> ScannerOptions {
+    ScannerOptions {
         before_context: options.before_context,
         after_context: options.after_context,
         max_matches: options.max_count,
@@ -292,7 +359,7 @@ fn build_scanner(options: &SearchOptions) -> NativeScanner {
         } else {
             ScanMode::Standard
         },
-    })
+    }
 }
 
 enum WorkerMessage {
@@ -556,6 +623,7 @@ fn receive_worker_messages(
     while let Ok(message) = receiver.recv() {
         match message {
             WorkerMessage::Output(batch) => {
+                emitter.search_matched = true;
                 if !emitter.text_batch(batch) {
                     stopped.store(true, Ordering::Relaxed);
                     break;
@@ -615,6 +683,7 @@ fn search_file(
         &mut sink,
         cancelled,
         sequential_hint,
+        options.files_with_matches,
     ) {
         Ok(result) => result,
         Err(error) => {
@@ -631,6 +700,7 @@ fn search_file(
         sink.emitter.is_stopped();
         return;
     }
+    sink.emitter.search_matched |= result.match_count > 0;
     if options.count && result.match_count > 0 && !sink.emitter.is_stopped() {
         let match_count = result.match_count;
         let value = if include_path {
@@ -675,6 +745,7 @@ fn search_file_streaming(
         &mut sink,
         Some(stopped),
         sequential_hint,
+        options.files_with_matches,
     );
     let search_result = match search_result {
         Ok(result) => result,
@@ -721,12 +792,29 @@ fn execute_search<S>(
     sink: &mut S,
     stopped: Option<&AtomicBool>,
     sequential_hint: bool,
+    files_only: bool,
 ) -> io::Result<ScanResult>
 where
     S: LineSink,
 {
-    let file = open_search_file(path, sequential_hint)?;
-    scanner.scan_reader(file, matcher, sink, stopped)
+    let mut file = open_search_file(path, sequential_hint)?;
+    if let Some(kind) = crate::compression::by_extension(path) {
+        scanner.scan_compressed_reader(kind, file, matcher, sink, stopped, ScanResult::default())
+    } else if files_only
+        && let Some(overlap) = matcher.literal_overlap()
+        && let Some(mut r) = scanner.literal_file_match(&mut file, matcher, overlap, stopped)?
+    {
+        // Both file-list sinks use only the path, never a line payload.
+        if r.match_count != 0 {
+            r.stopped = sink.matched(ScanLine {
+                bytes: &[],
+                line_number: 0,
+            })? == ScanControl::Stop;
+        }
+        Ok(r)
+    } else {
+        scanner.scan_reader(file, matcher, sink, stopped)
+    }
 }
 
 struct StreamingSearchSink<'a> {
@@ -897,6 +985,7 @@ struct FastFsSearchSink<'a> {
 
 impl LineSink for FastFsSearchSink<'_> {
     fn matched(&mut self, matched: ScanLine<'_>) -> io::Result<ScanControl> {
+        self.emitter.search_matched = true;
         if self.files_with_matches {
             self.emitter.text(&self.path.to_string_lossy());
             return Ok(ScanControl::Stop);
@@ -994,6 +1083,7 @@ fn parse_request(args: &[String]) -> Result<SearchRequest, ParseError> {
         } else {
             match arg.as_str() {
                 "--" => options_ended = true,
+                "-z" | "--search-zip" => {}
                 "-n" | "--line-number" => options.line_number = true,
                 "-i" | "--ignore-case" => options.ignore_case = true,
                 "-S" | "--smart-case" => options.smart_case = true,
@@ -1068,6 +1158,7 @@ fn parse_request(args: &[String]) -> Result<SearchRequest, ParseError> {
         pattern,
         roots,
         options,
+        explicit_roots: positional.len() > 1,
     })
 }
 

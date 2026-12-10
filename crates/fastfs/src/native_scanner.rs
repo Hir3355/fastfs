@@ -110,6 +110,92 @@ pub(crate) struct ScanResult {
 }
 
 /// Reusable state for scanning many files.
+pub(crate) struct PipelineScanner {
+    options: ScannerOptions,
+    state: StreamState,
+    matcher_buffer: Vec<u8>,
+    line_number: u64,
+    pub(crate) result: ScanResult,
+    pub(crate) finished: bool,
+}
+
+impl PipelineScanner {
+    pub(crate) fn new(options: ScannerOptions) -> Self {
+        Self {
+            options,
+            state: StreamState {
+                emit_context_breaks: options.before_context > 0 || options.after_context > 0,
+                ..StreamState::default()
+            },
+            matcher_buffer: Vec::new(),
+            line_number: 1,
+            result: ScanResult::default(),
+            finished: options.max_matches == Some(0),
+        }
+    }
+
+    /// Each PowerShell text record is newline-terminated, as for native stdin.
+    /// Matcher and context state survive between records; input is not retained.
+    pub(crate) fn push<M: LineMatcher, S: LineSink>(
+        &mut self,
+        bytes: &[u8],
+        matcher: &M,
+        sink: &mut S,
+        cancelled: Option<&AtomicBool>,
+    ) -> io::Result<()> {
+        for full_line in bytes.split_inclusive(|byte| *byte == b'\n') {
+            if self.finished || is_cancelled(cancelled) {
+                self.result.cancelled |= is_cancelled(cancelled);
+                self.finished = true;
+                break;
+            }
+            let (line, terminator) = if let Some(line) = full_line.strip_suffix(b"\r\n") {
+                (line, LineTerminator::CrLf)
+            } else if let Some(line) = full_line.strip_suffix(b"\n") {
+                (line, LineTerminator::Lf)
+            } else {
+                (full_line, LineTerminator::None)
+            };
+            let line = if self.line_number == 1 {
+                line.strip_prefix(b"\xef\xbb\xbf").unwrap_or(line)
+            } else {
+                line
+            };
+            if self.options.binary_detection == BinaryDetection::Quit && memchr(0, line).is_some() {
+                self.result.binary = true;
+                self.finished = true;
+                break;
+            }
+            let (start, len) = prepare_matcher_line(
+                &mut self.matcher_buffer,
+                line,
+                self.line_number == 1,
+                terminator,
+            );
+            if matches!(
+                process_stream_line(
+                    self.options,
+                    &mut self.state,
+                    matcher,
+                    sink,
+                    &self.matcher_buffer,
+                    line,
+                    start,
+                    len,
+                    self.line_number,
+                    cancelled,
+                    &mut self.result,
+                )?,
+                StreamFlow::Stopped
+            ) {
+                self.finished = true;
+            }
+            self.line_number = self.line_number.saturating_add(1);
+        }
+        Ok(())
+    }
+}
+
 pub(crate) struct NativeScanner {
     options: ScannerOptions,
     line_buffer: Vec<u8>,
@@ -142,6 +228,98 @@ impl NativeScanner {
         self.file_read_limit = 1024 * 1024;
     }
 
+    /// Path-only output needs no line numbers, context, or line allocation.
+    /// Return None with the reader rewound for encoded/compressed formats.
+    /// In binary-quit mode even a late NUL suppresses the match, but the
+    /// payload is read only once and memory is independent of line length.
+    pub(crate) fn literal_file_match<R: Read + Seek>(
+        &mut self,
+        reader: &mut R,
+        matcher: &crate::native_matcher::NativeMatcher,
+        overlap: usize,
+        cancelled: Option<&AtomicBool>,
+    ) -> io::Result<Option<ScanResult>> {
+        let mut result = ScanResult::default();
+        if self.options.max_matches == Some(0) {
+            return Ok(Some(result));
+        }
+        let quit_binary = self.options.binary_detection == BinaryDetection::Quit;
+        let mut first = true;
+        let mut keep = 0;
+        let mut chunk = READ_BUFFER_SIZE;
+        let buf = &mut self.file_buffer;
+        loop {
+            if is_cancelled(cancelled) {
+                return Ok(Some(ScanResult {
+                    cancelled: true,
+                    ..Default::default()
+                }));
+            }
+            if buf.len() < keep + chunk {
+                buf.resize(keep + chunk, 0);
+            }
+            let mut len = keep;
+            // Six bytes distinguish a compressed stream/BOM even on a short read.
+            loop {
+                match reader.read(&mut buf[len..keep + chunk]) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        len += n;
+                        if !first || len >= 6 {
+                            break;
+                        }
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {
+                        if is_cancelled(cancelled) {
+                            return Ok(Some(ScanResult {
+                                cancelled: true,
+                                ..Default::default()
+                            }));
+                        }
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            if len == keep {
+                break;
+            }
+            let start = if first {
+                let (encoding, bom) = detect_encoding(&buf[..len]);
+                if encoding != InputEncoding::Utf8
+                    || crate::compression::detect(&buf[..len]).is_some()
+                {
+                    reader.rewind()?;
+                    return Ok(None);
+                }
+                first = false;
+                bom
+            } else {
+                0
+            };
+            if quit_binary && memchr(0, &buf[keep..len]).is_some() {
+                return Ok(Some(ScanResult {
+                    binary: true,
+                    ..Default::default()
+                }));
+            }
+            if result.match_count == 0 && matcher.contains_literal_window(&buf[start..len]) {
+                result.match_count = 1;
+                result.candidate_count = 1;
+                if !quit_binary {
+                    break;
+                }
+            }
+            keep = if result.match_count == 0 {
+                overlap.min(len - start)
+            } else {
+                0
+            };
+            buf.copy_within(len - keep..len, 0);
+            chunk = 512 * 1024;
+        }
+        Ok(Some(result))
+    }
+
     /// Scans one reader. The generic matcher and sink keep the hot path
     /// statically dispatched; no per-line trait-object call is required.
     pub(crate) fn scan_reader<R, M, S>(
@@ -168,7 +346,7 @@ impl NativeScanner {
         let mut source = CancelReader::new(reader, cancelled);
         if !matcher.supports_block_search() {
             // Probe without seeking, including readers that return short reads.
-            let mut prefix = [0; 4];
+            let mut prefix = [0; 6];
             let mut len = 0;
             while len < prefix.len() {
                 match source.read(&mut prefix[len..]) {
@@ -183,21 +361,22 @@ impl NativeScanner {
                 }
             }
             let input = Cursor::new(&prefix[..len]).chain(source);
-            return if is_zstd(&prefix[..len]) {
-                self.scan_zstd_reader(input, matcher, sink, cancelled, result)
+            return if let Some(kind) = crate::compression::detect(&prefix[..len]) {
+                self.scan_compressed_reader(kind, input, matcher, sink, cancelled, result)
             } else {
                 self.scan_stream_reader(input, matcher, sink, cancelled, result)
             };
         }
 
         match self.read_whole_file(&mut source, cancelled)? {
-            WholeFileRead::Zstd => {
+            WholeFileRead::Compressed(kind) => {
                 // Reuse the normal first read for detection: ordinary files do
                 // not pay for an extra allocation, read, or seek. Restore the
                 // reusable buffer even if decoding fails or the sink stops.
                 let replay = std::mem::take(&mut self.file_buffer);
                 let input = Cursor::new(replay.as_slice()).chain(source);
-                let outcome = self.scan_zstd_reader(input, matcher, sink, cancelled, result);
+                let outcome =
+                    self.scan_compressed_reader(kind, input, matcher, sink, cancelled, result);
                 self.file_buffer = replay;
                 outcome
             }
@@ -281,23 +460,31 @@ impl NativeScanner {
         }
     }
 
-    fn scan_zstd_reader<R, M, S>(
+    pub(crate) fn scan_compressed_reader<R, M, S>(
         &mut self,
+        kind: crate::compression::Compression,
         reader: R,
         matcher: &M,
         sink: &mut S,
         cancelled: Option<&AtomicBool>,
-        result: ScanResult,
+        mut result: ScanResult,
     ) -> io::Result<ScanResult>
     where
         R: Read,
         M: LineMatcher,
         S: LineSink,
     {
+        if self.options.max_matches == Some(0) {
+            return Ok(result);
+        }
+        if is_cancelled(cancelled) {
+            result.cancelled = true;
+            return Ok(result);
+        }
         // Both sides are cancellable, including compressed input consumed by
         // the decoder before it produces output. Concatenated and skippable
         // frames are handled by the decoder, without temporary files.
-        let decoder = ZstdReader::new(CancelReader::new(reader, cancelled))?;
+        let decoder = crate::compression::decoder(kind, CancelReader::new(reader, cancelled))?;
         self.scan_stream_reader(
             CancelReader::new(decoder, cancelled),
             matcher,
@@ -437,8 +624,10 @@ impl NativeScanner {
                 return Ok(WholeFileRead::Complete);
             }
             self.file_buffer.truncate(start + read);
-            if start < 4 && is_zstd(&self.file_buffer) {
-                return Ok(WholeFileRead::Zstd);
+            if start < 6
+                && let Some(kind) = crate::compression::detect(&self.file_buffer)
+            {
+                return Ok(WholeFileRead::Compressed(kind));
             }
             if self.options.binary_detection == BinaryDetection::Quit {
                 if encoding.is_none() && self.file_buffer.len() >= 3 {
@@ -1148,29 +1337,21 @@ fn detect_encoding(bytes: &[u8]) -> (InputEncoding, usize) {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum WholeFileRead {
-    Zstd,
+    Compressed(crate::compression::Compression),
     Complete,
     Binary,
     Cancelled,
     TooLarge,
 }
 
-fn is_zstd(bytes: &[u8]) -> bool {
-    let Some(prefix) = bytes.get(..4) else {
-        return false;
-    };
-    let magic = u32::from_le_bytes(prefix.try_into().unwrap());
-    magic == 0xFD2F_B528 || magic & 0xFFFF_FFF0 == 0x184D_2A50
-}
-
 /// Return output at frame boundaries before looking at the following frame.
 /// This lets a stopped sink avoid decoding (or reporting errors in) the tail.
-struct ZstdReader<R: Read> {
+pub(crate) struct ZstdReader<R: Read> {
     decoder: Option<zstd::stream::read::Decoder<'static, BufReader<R>>>,
 }
 
 impl<R: Read> ZstdReader<R> {
-    fn new(reader: R) -> io::Result<Self> {
+    pub(crate) fn new(reader: R) -> io::Result<Self> {
         Ok(Self {
             decoder: Some(zstd::stream::read::Decoder::new(reader)?.single_frame()),
         })
@@ -1725,6 +1906,151 @@ mod tests {
     use std::io::{self, BufRead, BufReader, Cursor, Read, Seek, SeekFrom};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    #[test]
+    fn filename_literal_search_preserves_boundaries_binary_policy_and_unicode_folding() {
+        let matcher = NativeMatcher::build(
+            "wxsqlite|line-hq02-viewer|wxsqlite3|sqlite3mc|kelvin",
+            MatcherOptions {
+                ignore_case: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let overlap = matcher.literal_overlap().unwrap();
+        let mut scanner = NativeScanner::new(ScannerOptions {
+            mode: ScanMode::FilesWithMatches,
+            ..Default::default()
+        });
+        for boundary in [
+            super::READ_BUFFER_SIZE,
+            super::READ_BUFFER_SIZE + 512 * 1024,
+        ] {
+            for hit in ["WXSQLITE", "ſQLite3mc", "Kelvin", "missing"] {
+                for split in 1..hit.len() {
+                    let mut input = vec![b'!'; boundary - split];
+                    input.extend_from_slice(hit.as_bytes());
+                    input.extend_from_slice(" 日本語".as_bytes());
+                    let result = scanner
+                        .literal_file_match(&mut Cursor::new(&input), &matcher, overlap, None)
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(
+                        result.match_count,
+                        u64::from(hit != "missing"),
+                        "{boundary} {hit} {split}"
+                    );
+                }
+            }
+        }
+        let mut late_binary = vec![b'x'; 2 * 1024 * 1024];
+        late_binary[..9].copy_from_slice(b"sqlite3mc");
+        late_binary.push(0);
+        let result = scanner
+            .literal_file_match(&mut Cursor::new(late_binary), &matcher, overlap, None)
+            .unwrap()
+            .unwrap();
+        assert!(result.binary);
+        assert_eq!(result.match_count, 0);
+        for input in [&b"\xff\xfeS\0"[..], &b"\x1f\x8bxxxx"[..]] {
+            let mut file = Cursor::new(input);
+            assert!(
+                scanner
+                    .literal_file_match(&mut file, &matcher, overlap, None)
+                    .unwrap()
+                    .is_none()
+            );
+            assert_eq!(file.position(), 0);
+        }
+        for pattern in ["^wxsqlite", r"sqlite\d+", r"\Asqlite\z"] {
+            assert!(
+                NativeMatcher::build(pattern, MatcherOptions::default())
+                    .unwrap()
+                    .literal_overlap()
+                    .is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn pipeline_records_preserve_search_modes_context_and_anchors() {
+        let records: &[&[u8]] = &[
+            b"before\r\n",
+            b"needle first\n",
+            b"middle\n",
+            b"needle last\n",
+            b"after\n",
+        ];
+        let input = records.concat();
+        let options = [
+            ScannerOptions::default(),
+            ScannerOptions {
+                before_context: 1,
+                after_context: 1,
+                ..ScannerOptions::default()
+            },
+            ScannerOptions {
+                mode: ScanMode::Count,
+                ..ScannerOptions::default()
+            },
+            ScannerOptions {
+                mode: ScanMode::FilesWithMatches,
+                ..ScannerOptions::default()
+            },
+            ScannerOptions {
+                max_matches: Some(1),
+                after_context: 2,
+                ..ScannerOptions::default()
+            },
+        ];
+        for options in options {
+            for pattern in ["needle", r"\Abefore", r"^needle.*$", "missing"] {
+                let matcher = NativeMatcher::build(pattern, MatcherOptions::default()).unwrap();
+                let mut expected = RecordingSink::default();
+                let expected_result = NativeScanner::new(options)
+                    .scan_reader(Cursor::new(&input), &matcher, &mut expected, None)
+                    .unwrap();
+                let mut scanner = super::PipelineScanner::new(options);
+                let mut actual = RecordingSink::default();
+                for record in records {
+                    scanner.push(record, &matcher, &mut actual, None).unwrap();
+                }
+                assert_eq!(actual.events, expected.events, "{pattern}");
+                assert_eq!(scanner.result, expected_result, "{pattern}");
+                assert!(scanner.state.before.len() <= options.before_context);
+            }
+        }
+    }
+
+    #[test]
+    fn pipeline_multiline_empty_unicode_and_cancellation() {
+        let matcher = NativeMatcher::build("needle|^$", MatcherOptions::default()).unwrap();
+        let mut scanner = super::PipelineScanner::new(ScannerOptions::default());
+        let mut sink = RecordingSink::default();
+        scanner
+            .push(
+                "needle 日本語\r\n\nneedle final\n".as_bytes(),
+                &matcher,
+                &mut sink,
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            sink.events,
+            [
+                Event::Match(1, "needle 日本語".into()),
+                Event::Match(2, "".into()),
+                Event::Match(3, "needle final".into())
+            ]
+        );
+        let cancelled = AtomicBool::new(true);
+        scanner
+            .push(b"needle\n", &matcher, &mut sink, Some(&cancelled))
+            .unwrap();
+        assert!(scanner.result.cancelled);
+        assert!(scanner.finished);
+        assert_eq!(sink.events.len(), 3);
+    }
 
     #[derive(Default)]
     struct RecordingSink {

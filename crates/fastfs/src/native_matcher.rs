@@ -62,6 +62,8 @@ pub(crate) enum NativeMatcher {
 #[derive(Clone)]
 pub(crate) struct FastLiteralMatcher {
     engine: LiteralEngine,
+    max_match_bytes: usize,
+    unicode_fold_leads: Vec<u8>,
     /// ASCII-only case folding is exact for an ASCII input prefix. A generic
     /// fallback preserves Unicode case-folding semantics after non-ASCII data.
     ascii_case_insensitive: bool,
@@ -165,6 +167,33 @@ impl NativeMatcher {
         true
     }
 
+    /// Only these unanchored literals can be matched in arbitrary byte
+    /// windows without access to preceding/following word or line boundaries.
+    pub(crate) fn literal_overlap(&self) -> Option<usize> {
+        match self {
+            Self::Literal(m) if !m.word_regexp => Some(m.max_match_bytes - 1),
+            _ => None,
+        }
+    }
+
+    /// Existence only: any ASCII-folded hit in a mixed buffer is a valid
+    /// Unicode hit. Only a miss can require the Unicode fallback. In
+    /// particular Japanese UTF-8 by itself need not disable literal search.
+    pub(crate) fn contains_literal_window(&self, window: &[u8]) -> bool {
+        let Self::Literal(m) = self else {
+            unreachable!()
+        };
+        debug_assert!(!m.word_regexp);
+        m.find_fast(window, 0, window.len()).is_some()
+            || (m.ascii_case_insensitive
+                && m.unicode_fold_leads
+                    .iter()
+                    .any(|&b| memchr::memchr(b, window).is_some())
+                && m.fallback
+                    .as_ref()
+                    .is_some_and(|regex| regex.is_match(window)))
+    }
+
     /// Find the first match at or after `at` in a complete search buffer.
     ///
     /// The caller owns binary detection for block searching. This avoids an
@@ -215,6 +244,29 @@ impl FastLiteralMatcher {
         text: bool,
         fallback: Option<Regex>,
     ) -> Result<Self, MatcherError> {
+        // The case-insensitive fast path is built only from ASCII literals.
+        // One Unicode simple-fold equivalent occupies at most four UTF-8 bytes.
+        let max_match_bytes = literals.iter().map(Vec::len).max().unwrap()
+            * if ascii_case_insensitive { 4 } else { 1 };
+        let mut unicode_fold_leads = Vec::new();
+        if ascii_case_insensitive {
+            // Use the same Unicode tables as the fallback regex, not a list
+            // of special-case letters tied to a particular Unicode version.
+            let mut folded = ClassUnicode::new(
+                literals
+                    .iter()
+                    .flatten()
+                    .map(|&b| ClassUnicodeRange::new(char::from(b), char::from(b))),
+            );
+            folded.case_fold_simple();
+            for range in folded.ranges() {
+                for ch in range.start().max('\u{80}')..=range.end() {
+                    unicode_fold_leads.push(ch.encode_utf8(&mut [0; 4]).as_bytes()[0]);
+                }
+            }
+            unicode_fold_leads.sort_unstable();
+            unicode_fold_leads.dedup();
+        }
         let engine = if literals.len() == 1 && !ascii_case_insensitive {
             LiteralEngine::Single(Arc::new(memmem::Finder::new(&literals[0]).into_owned()))
         } else {
@@ -228,6 +280,8 @@ impl FastLiteralMatcher {
         };
         Ok(Self {
             engine,
+            max_match_bytes,
+            unicode_fold_leads,
             ascii_case_insensitive,
             word_regexp,
             text,
@@ -243,19 +297,10 @@ impl FastLiteralMatcher {
             return self.find_fast(haystack, at, haystack.len());
         }
 
-        // Unicode simple case folding includes a small number of non-ASCII
-        // equivalents for ASCII letters. Search the leading ASCII prefix
-        // directly, then delegate the remaining input to the full regex when
-        // needed so that no Unicode match is silently lost.
-        let first_non_ascii = haystack[at..]
-            .iter()
-            .position(|byte| !byte.is_ascii())
-            .map_or(haystack.len(), |offset| at + offset);
-        if let Some(found) = self.find_fast(haystack, at, first_non_ascii) {
-            return Some(found);
-        }
-        if first_non_ascii == haystack.len() {
-            return None;
+        // The slice ASCII test is vectorized. Mixed input uses the full
+        // Unicode regex (including matches straddling an ASCII prefix).
+        if haystack[at..].is_ascii() {
+            return self.find_fast(haystack, at, haystack.len());
         }
         self.fallback.as_ref().and_then(|regex| {
             regex

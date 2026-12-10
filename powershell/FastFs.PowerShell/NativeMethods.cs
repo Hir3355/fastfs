@@ -5,12 +5,43 @@ namespace FastFs.PowerShell;
 
 internal static class NativeMethods
 {
-    private const uint ExpectedAbiVersion = 3;
+    private const uint ExpectedAbiVersion = 4;
     private static readonly Lazy<uint> AbiVersion = new(GetAbiVersion);
     private static readonly object LibraryLock = new();
     private static IntPtr _libraryHandle;
 
     internal delegate int EventCallback(IntPtr data, UIntPtr length, IntPtr context);
+
+    [DllImport("fastfs", EntryPoint = "fastfs_text_search_create", CallingConvention = CallingConvention.Winapi)]
+    private static extern int CreateTextSearchNative(byte[] request, UIntPtr length,
+        EventCallback callback, IntPtr context, FastFsCancellationHandle cancellation,
+        out FastFsTextSearchHandle handle);
+
+    [DllImport("fastfs", EntryPoint = "fastfs_text_search_push", CallingConvention = CallingConvention.Winapi)]
+    internal static extern int PushTextSearch(FastFsTextSearchHandle handle, byte[] bytes,
+        UIntPtr length, byte finish, EventCallback callback, IntPtr context);
+
+    [DllImport("fastfs", EntryPoint = "fastfs_text_search_destroy", CallingConvention = CallingConvention.Winapi)]
+    private static extern void DestroyTextSearchNative(IntPtr handle);
+
+    internal static int CreateTextSearch(byte[] request, EventCallback callback,
+        FastFsCancellationHandle cancellation, out FastFsTextSearchHandle handle)
+    {
+        EnsureAbiVersion();
+        return CreateTextSearchNative(request, (UIntPtr)request.Length, callback,
+            IntPtr.Zero, cancellation, out handle);
+    }
+
+    internal sealed class FastFsTextSearchHandle : SafeHandle
+    {
+        public FastFsTextSearchHandle() : base(IntPtr.Zero, ownsHandle: true) { }
+        public override bool IsInvalid => handle == IntPtr.Zero || handle == new IntPtr(-1);
+        protected override bool ReleaseHandle()
+        {
+            try { DestroyTextSearchNative(handle); return true; }
+            catch { return false; }
+        }
+    }
 
     static NativeMethods()
     {

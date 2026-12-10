@@ -42,10 +42,16 @@ if (-not (Test-Path -LiteralPath $rustStdCopyright -PathType Leaf)) {
 }
 
 Copy-Item -LiteralPath $rustLibrary -Destination $moduleDirectory
+Copy-Item -LiteralPath (Join-Path $projectRoot "target\$rustProfile\fastfs-cli.exe") -Destination (Join-Path $moduleDirectory 'fastfs.exe')
+Copy-Item -LiteralPath (Join-Path $projectRoot "target\$rustProfile\fastfs-agent.exe") -Destination $moduleDirectory
+Copy-Item -LiteralPath (Join-Path $projectRoot 'startup.ps1') -Destination $moduleDirectory
 Copy-Item -LiteralPath (Join-Path $managedOutput 'FastFs.PowerShell.dll') -Destination $moduleDirectory
 Copy-Item -LiteralPath (Join-Path $projectRoot 'powershell\FastFs.PowerShell\FastFs.psd1') -Destination $moduleDirectory
+Copy-Item -LiteralPath (Join-Path $projectRoot 'powershell\FastFs.PowerShell\FastFs.psm1') -Destination $moduleDirectory
 Copy-Item -LiteralPath (Join-Path $projectRoot 'LICENSE') -Destination $moduleDirectory
 Copy-Item -LiteralPath (Join-Path $projectRoot 'THIRD_PARTY_NOTICES.md') -Destination $moduleDirectory
+& (Join-Path $projectRoot 'scripts\generate-dependency-notices.ps1') `
+    -OutputPath (Join-Path $moduleDirectory 'THIRD_PARTY_DEPENDENCIES.txt')
 Copy-Item -LiteralPath $rustStdCopyright `
     -Destination (Join-Path $moduleDirectory 'RUST-STDLIB-COPYRIGHT.html')
 

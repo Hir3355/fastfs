@@ -239,7 +239,7 @@ if (@($noIgnoreMatches | Where-Object { $_ -match 'ignored\.txt:1:Needle ignored
     throw 'rg の.rgignoreまたは-NoIgnoreが不正です'
 }
 
-$pipelineMatches = [string[]]@($searchPath | fastfs rg -n -F 'Needle')
+$pipelineMatches = [string[]]@(fastfs ls $searchPath | fastfs rg -n -F 'Needle')
 if ($pipelineMatches.Count -ne 2 -or $pipelineMatches[0] -ne '2:Needle one') {
     throw 'rg の固定文字列またはパイプライン入力が不正です'
 }
@@ -449,7 +449,7 @@ $zstdMatches = [string[]]@(fastfs rg -n -C 1 'Needle' $zstdPath)
 if (-not [Linq.Enumerable]::SequenceEqual($zstdMatches, $expectedSearchMatches)) {
     throw 'rg のZstandard検索の行番号・文脈が不正です'
 }
-$zstdPiped = [string[]]@($zstdOtherPath | fastfs rg -n 'Needle')
+$zstdPiped = [string[]]@(fastfs ls $zstdOtherPath | fastfs rg -n 'Needle')
 if ($zstdPiped.Count -ne 2 -or $zstdPiped[0] -ne '2:Needle one') {
     throw 'rg の拡張子非依存のZstandard自動判定・パイプラインが不正です'
 }
@@ -471,4 +471,69 @@ if ($zstdErrors.Count -ne 1 -or $zstdErrors[0] -isnot [Management.Automation.Err
     throw 'rg のZstandard破損データが ErrorRecord へ正しく変換されませんでした'
 }
 
+$stdinRecords = [string[]]@('- [ Options ] -', '17200 first', 'unrelated', '17299 日本語')
+$stdinMatches = [string[]]@($stdinRecords | fastfs rg -n '172[0-9][0-9]')
+if (-not [Linq.Enumerable]::SequenceEqual($stdinMatches, [string[]]@('2:17200 first', '4:17299 日本語'))) {
+    throw 'rg のテキストパイプ検索または行番号が不正です'
+}
+$stdinContext = [string[]]@(@('before', 'Needle one', 'between', 'Needle two', 'after') |
+    fastfs rg -n -C 1 'Needle')
+if (-not [Linq.Enumerable]::SequenceEqual($stdinContext, $expectedSearchMatches)) {
+    throw 'rg のパイプ入力間の文脈表示が不正です'
+}
+if (@($stdinRecords | fastfs rg -Count '172[0-9][0-9]')[0] -ne '2' -or
+    @($stdinRecords | fastfs rg -Count 'absent')[0] -ne '0' -or
+    @(@() | fastfs rg -Count 'Needle')[0] -ne '0') {
+    throw 'rg のテキストパイプの件数または空入力が不正です'
+}
+$stdinMultiline = [string[]]@("before`r`nNeedle 日本語" | fastfs rg -n 'Needle')
+if ($stdinMultiline.Count -ne 1 -or $stdinMultiline[0] -ne '2:Needle 日本語') {
+    throw 'rg の複数行文字列のパイプ検索が不正です'
+}
+$stdinEmptyLine = [string[]]@(@('', 'a', '') | fastfs rg -n '^$')
+if (-not [Linq.Enumerable]::SequenceEqual($stdinEmptyLine, [string[]]@('1:', '3:'))) {
+    throw 'rg の空文字列のパイプ検索が不正です'
+}
+$stdinLimited = @($stdinRecords | fastfs rg -m 1 '172[0-9][0-9]')
+$stdinHead = @($stdinRecords | fastfs rg '172[0-9][0-9]' | head 1)
+if ($stdinLimited.Count -ne 1 -or $stdinHead.Count -ne 1 -or
+    @($stdinRecords | fastfs rg -FilesWithMatches '172[0-9][0-9]')[0] -ne '<stdin>') {
+    throw 'rg のテキストパイプの制限またはファイル名のみ表示が不正です'
+}
+$explicitPathMatches = @('unrelated' | fastfs rg -n 'Needle' $searchPath)
+if ($explicitPathMatches.Count -ne 2 -or @($searchPath | fastfs rg -Count 'Needle')[0] -ne '0') {
+    throw 'rg の明示的パスまたは文字列のテキスト扱いが不正です'
+}
+$directInput = @(fastfs rg -n 'Needle' -InputObject 'Needle direct')
+if ($directInput.Count -ne 1 -or $directInput[0] -ne '1:Needle direct') {
+    throw 'rg の InputObject 指定が不正です'
+}
+$stdinErrors = @()
+$null = @($stdinRecords | fastfs rg '(' -ErrorAction SilentlyContinue -ErrorVariable +stdinErrors)
+if ($stdinErrors.Count -ne 1 -or $stdinErrors[0].FullyQualifiedErrorId -notlike 'FastFs.InvalidPattern*') {
+    throw 'rg のパイプ検索の正規表現エラー変換が不正です'
+}
+$nativeScript = "Write-Output '- [ Options ] -'; Write-Output '17200 hash'"
+$nativeStdin = @(& (Join-Path $PSHOME 'pwsh.exe') -NoProfile -Command $nativeScript |
+    fastfs rg '172[0-9][0-9]')
+if ($nativeStdin.Count -ne 1 -or $nativeStdin[0] -ne '17200 hash') {
+    throw 'rg の外部プロセス出力の検索が不正です'
+}
+$streamingState = @{ Read = 0 }
+$observedReads = [Collections.Generic.List[int]]::new()
+$null = @(1..3 | ForEach-Object {
+    $streamingState.Read++
+    "hit $_"
+} | fastfs rg '^hit' | ForEach-Object { $observedReads.Add($streamingState.Read) })
+if (-not [Linq.Enumerable]::SequenceEqual($observedReads, [int[]]@(1, 2, 3))) {
+    throw 'rg のテキスト入力がストリーミング処理されていません'
+}
+$streamingState.Read = 0
+$chainedText = @(fastfs cat $batchTextPath | ForEach-Object {
+    $streamingState.Read++
+    $_
+} | fastfs rg '^line-' | head 1)
+if ($chainedText.Count -ne 1 -or $streamingState.Read -ne 1) {
+    throw 'rg のテキスト検索から FastFs 上流への停止伝播が不正です'
+}
 Write-Output 'FastFs のスモークテストに成功しました'

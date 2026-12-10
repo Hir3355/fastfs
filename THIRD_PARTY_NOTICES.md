@@ -3,6 +3,10 @@
 FastFs uses the following general-purpose Rust crates. The versions are
 the versions locked in `Cargo.lock`.
 
+The capture/PCRE2, encoding and compression dependencies and their exact
+upstream license texts are included in `THIRD_PARTY_DEPENDENCIES.txt`, generated
+from the locked runtime dependency graph and bundled native-library notices.
+
 | Crate | Version | License used by FastFs |
 | --- | ---: | --- |
 | `aho-corasick` | 1.1.5 | MIT |

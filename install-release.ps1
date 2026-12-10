@@ -74,6 +74,7 @@ try {
         'THIRD_PARTY_NOTICES.md',
         'RUST-STDLIB-COPYRIGHT.html'
     )
+    if ($manifest.RootModule -eq 'FastFs.psm1') { $requiredFiles += @('FastFs.psm1','THIRD_PARTY_DEPENDENCIES.txt') }
     foreach ($name in $requiredFiles) {
         $sourcePath = Join-Path $sourceDirectory $name
         if (-not (Test-Path -LiteralPath $sourcePath -PathType Leaf)) {
@@ -90,6 +91,18 @@ try {
     $env:PSModulePath = (@($moduleDirectory) + @($env:PSModulePath -split ';' | Where-Object { $_ -and $_ -ne $moduleDirectory })) -join ';'
 
     $alreadyInstalled = Test-Path -LiteralPath $destination -PathType Container
+    # Older release archives are module-only. Keep their install path functional.
+    $cliSource = Join-Path $sourceDirectory 'fastfs.exe'
+    $cliDirectory = Join-Path $moduleRoot 'bin'
+    if (Test-Path -LiteralPath $cliSource -PathType Leaf) {
+        [IO.Directory]::CreateDirectory($cliDirectory) | Out-Null
+        $cliDestination = Join-Path $cliDirectory 'fastfs.exe'
+        if (-not (Test-Path -LiteralPath $cliDestination -PathType Leaf) -or
+            (Get-FileHash -LiteralPath $cliSource).Hash -ne (Get-FileHash -LiteralPath $cliDestination).Hash) {
+            Copy-Item -LiteralPath $cliSource -Destination $cliDestination
+        }
+        Write-Output "FastFs CLI: $cliDestination"
+    }
     if ($alreadyInstalled) {
         foreach ($name in $requiredFiles) {
             $sourcePath = Join-Path $sourceDirectory $name

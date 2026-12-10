@@ -38,8 +38,10 @@ foreach ($name in @(
     'FastFs.PowerShell.dll',
     'fastfs.dll',
     'FastFs.psd1',
+    'FastFs.psm1',
     'LICENSE',
     'THIRD_PARTY_NOTICES.md',
+    'THIRD_PARTY_DEPENDENCIES.txt',
     'RUST-STDLIB-COPYRIGHT.html'
 )) {
     Copy-Item -LiteralPath (Join-Path $sourceDirectory $name) -Destination $destination
@@ -55,3 +57,7 @@ if ($updatedModulePath -cne $userModulePath) {
 $env:PSModulePath = (@($moduleDirectory) + @($env:PSModulePath -split ';' | Where-Object { $_ -and $_ -ne $moduleDirectory })) -join ';'
 
 Write-Output "FastFs $($manifest.ModuleVersion) をインストールしました: $destination"
+$cliDirectory = Join-Path $moduleDirectory 'FastFs\bin'
+[IO.Directory]::CreateDirectory($cliDirectory) | Out-Null
+Copy-Item -LiteralPath (Join-Path $sourceDirectory 'fastfs.exe') -Destination $cliDirectory
+Write-Output "FastFs CLI: $(Join-Path $cliDirectory 'fastfs.exe')"
