@@ -20,12 +20,27 @@ use std::sync::{
 };
 
 const FILE_BATCH_SIZE: usize = 64;
+const FILE_BATCH_BYTES: u64 = 1024 * 1024;
 const MAX_BUFFERED_DIRECTORY_ENTRIES: usize = 4096;
 const MAX_BRACE_EXPANSIONS: usize = 256;
 const MAX_USER_GLOB_BYTES: usize = 16 * 1024;
 const MAX_GENERAL_GLOB_BYTES: usize = 1024;
 const MAX_GLOB_MEMO_STATES: usize = 256 * 1024;
 const MAX_IGNORE_FILE_BYTES: usize = 8 * 1024 * 1024;
+
+/// Windows directory enumeration includes the length. Elsewhere avoid
+/// issuing a stat per candidate just to choose a scheduling/read hint.
+pub(crate) fn enumerated_file_len(entry: &DirEntry) -> u64 {
+    #[cfg(windows)]
+    {
+        entry.metadata().map_or(0, |m| m.len())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = entry;
+        0
+    }
+}
 
 /// Options that affect recursive file discovery.
 #[derive(Clone, Debug, Default)]
@@ -573,7 +588,8 @@ fn expand_directory_streaming<E, C>(
         }
     }
 
-    let mut files = Vec::with_capacity(FILE_BATCH_SIZE);
+    let mut files = Vec::new();
+    let mut batch_bytes = 0u64;
     for entry in buffered.into_iter().chain(entries) {
         if !should_continue() {
             return;
@@ -603,14 +619,13 @@ fn expand_directory_streaming<E, C>(
         ) {
             ClassifiedEntry::Skip => {}
             ClassifiedEntry::File(file) => {
+                batch_bytes = batch_bytes.saturating_add(file.len());
                 files.push(file);
-                if files.len() == FILE_BATCH_SIZE
-                    && !emit(WorkItem::Files(std::mem::replace(
-                        &mut files,
-                        Vec::with_capacity(FILE_BATCH_SIZE),
-                    )))
-                {
-                    return;
+                if files.len() == FILE_BATCH_SIZE || batch_bytes >= FILE_BATCH_BYTES {
+                    if !emit(WorkItem::Files(std::mem::take(&mut files))) {
+                        return;
+                    }
+                    batch_bytes = 0;
                 }
             }
             ClassifiedEntry::Directory(directory) => {
@@ -683,10 +698,11 @@ fn classify_entry(
     }
     if file_type.is_file() {
         if should_emit_file(walker, context, root_base, &path) {
-            // Recursive walks avoid a separate metadata syscall for every
-            // regular file. A zero length only disables the optional
-            // sequential-read hint; it does not affect matching semantics.
-            ClassifiedEntry::File(WalkEntry::new(display_path, path, 0))
+            ClassifiedEntry::File(WalkEntry::new(
+                display_path,
+                path,
+                enumerated_file_len(&entry),
+            ))
         } else {
             ClassifiedEntry::Skip
         }
@@ -2399,6 +2415,32 @@ mod tests {
         });
         assert_eq!(count.load(Ordering::Relaxed), 200);
         fs::remove_dir_all(root).expect("remove test directory");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn large_siblings_can_be_claimed_independently() {
+        let root = temp_directory("file-work-budget");
+        for i in 0..4 {
+            fs::File::create(root.join(i.to_string()))
+                .unwrap()
+                .set_len(2 * super::FILE_BATCH_BYTES)
+                .unwrap();
+        }
+        let walker = NativeWalker::new(vec![root.clone()], NativeWalkOptions::default()).unwrap();
+        let runtime = super::WalkRuntime::new(false);
+        let mut work = walker.initial_work(&runtime);
+        let super::WorkItem::Directory(task) = work.pop().unwrap() else {
+            panic!("expected the explicit root directory");
+        };
+        let batches = super::expand_directory(&walker, &runtime, task);
+        assert_eq!(batches.len(), 4);
+        assert!(
+            batches
+                .iter()
+                .all(|item| matches!(item, super::WorkItem::Files(files) if files.len() == 1))
+        );
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

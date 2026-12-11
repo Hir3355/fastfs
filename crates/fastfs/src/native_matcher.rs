@@ -64,6 +64,7 @@ pub(crate) struct FastLiteralMatcher {
     engine: LiteralEngine,
     max_match_bytes: usize,
     unicode_fold_leads: Vec<u8>,
+    required_ascii: Option<u8>,
     /// ASCII-only case folding is exact for an ASCII input prefix. A generic
     /// fallback preserves Unicode case-folding semantics after non-ASCII data.
     ascii_case_insensitive: bool,
@@ -194,6 +195,15 @@ impl NativeMatcher {
                     .is_some_and(|regex| regex.is_match(window)))
     }
 
+    /// If every branch needs this ASCII byte, and it has no non-ASCII
+    /// simple-fold equivalent, its absence proves that no branch can match.
+    pub(crate) fn required_ascii_case_pair(&self) -> Option<(u8, u8)> {
+        match self {
+            Self::Literal(m) => m.required_ascii.map(|b| (b, b.to_ascii_uppercase())),
+            _ => None,
+        }
+    }
+
     /// Find the first match at or after `at` in a complete search buffer.
     ///
     /// The caller owns binary detection for block searching. This avoids an
@@ -267,6 +277,11 @@ impl FastLiteralMatcher {
             unicode_fold_leads.sort_unstable();
             unicode_fold_leads.dedup();
         }
+        let required_ascii = if ascii_case_insensitive && !word_regexp && literals.len() > 1 {
+            common_ascii_anchor(&literals)
+        } else {
+            None
+        };
         let engine = if literals.len() == 1 && !ascii_case_insensitive {
             LiteralEngine::Single(Arc::new(memmem::Finder::new(&literals[0]).into_owned()))
         } else {
@@ -282,6 +297,7 @@ impl FastLiteralMatcher {
             engine,
             max_match_bytes,
             unicode_fold_leads,
+            required_ascii,
             ascii_case_insensitive,
             word_regexp,
             text,
@@ -322,6 +338,28 @@ impl FastLiteralMatcher {
             }
         }
     }
+}
+
+fn common_ascii_anchor(literals: &[Vec<u8>]) -> Option<u8> {
+    // Intersect the ASCII letters of all alternatives in one pass.
+    let common = literals.iter().fold((1u32 << 26) - 1, |mask, literal| {
+        mask & literal
+            .iter()
+            .filter(|b| b.is_ascii_alphabetic())
+            .fold(0, |bits, b| bits | 1 << (b.to_ascii_lowercase() - b'a'))
+    });
+    let candidates: Vec<_> = (b'a'..=b'z')
+        .filter(|&b| common & (1 << (b - b'a')) != 0)
+        .filter(|&b| {
+            let mut folded =
+                ClassUnicode::new([ClassUnicodeRange::new(char::from(b), char::from(b))]);
+            folded.case_fold_simple();
+            folded.ranges().iter().all(|range| range.end().is_ascii())
+        })
+        .collect();
+    let &first = candidates.first()?;
+    let pair = memchr::arch::all::packedpair::Pair::new(&candidates);
+    Some(pair.map_or(first, |pair| candidates[usize::from(pair.index1())]))
 }
 
 impl RegexMatcher {

@@ -730,11 +730,8 @@ fn find_root(
         }
 
         if descend {
-            match opened.unwrap_or_else(|| fs::read_dir(&path)) {
-                Ok(entries) => stack.push(FindFrame {
-                    path,
-                    entries: find_prefetch::Entries::plain(entries),
-                }),
+            match opened.unwrap_or_else(|| fs::read_dir(&path).map(find_prefetch::Entries::plain)) {
+                Ok(entries) => stack.push(FindFrame { path, entries }),
                 Err(error) => emit_io_error("WalkFailed", &path, error, emitter),
             }
         }

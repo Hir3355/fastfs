@@ -3,7 +3,9 @@ use crate::native_scanner::{
     BinaryDetection, LineSink, NativeScanner, PipelineScanner, ScanControl, ScanLine, ScanMode,
     ScanResult, ScannerOptions,
 };
-use crate::native_walker::{NativeWalkOptions, NativeWalker, WalkControl, WalkError};
+use crate::native_walker::{
+    NativeWalkOptions, NativeWalker, WalkControl, WalkError, enumerated_file_len,
+};
 use crate::search_cache::{
     FileListCacheKey, begin as begin_cache, commit as commit_cache, lookup as lookup_cache,
 };
@@ -168,11 +170,10 @@ pub(crate) fn rg(args: &[String], emitter: &mut Emitter) {
         }
     };
 
-    let include_path = request.roots.len() > 1 || request.roots.iter().any(|path| path.is_dir());
-
     let has_directory = request.roots.iter().any(|path| path.is_dir());
-    let use_parallel = should_search_parallel(&request.roots, request.options.follow);
-    if !use_parallel {
+    let include_path = request.roots.len() > 1 || has_directory;
+    let work = probe_search_work(&request.roots, request.options.follow);
+    if work == SearchWork::Serial {
         let sequential_hint = !has_directory && use_sequential_hint(&request.options);
         search_sequential(
             &walker,
@@ -186,6 +187,20 @@ pub(crate) fn rg(args: &[String], emitter: &mut Emitter) {
     }
 
     let thread_count = search_thread_count(&request.roots);
+    if let SearchWork::FewLarge(files) = work {
+        // The bounded probe saw the whole tree. Too few paths for the
+        // directory cache: don't snapshot ignore files or start a watcher.
+        search_parallel_walk(
+            walker,
+            matcher,
+            include_path,
+            request.options,
+            thread_count.min(files),
+            false,
+            emitter,
+        );
+        return;
+    }
     let cache_key = FileListCacheKey::new(
         &request.roots,
         &current_dir,
@@ -288,45 +303,73 @@ fn search_thread_count(roots: &[PathBuf]) -> usize {
     choose_thread_count(logical, physical, roots_are_fast_storage(roots))
 }
 
-fn should_search_parallel(roots: &[PathBuf], follow: bool) -> bool {
+#[derive(Debug, PartialEq, Eq)]
+enum SearchWork {
+    Serial,
+    FewLarge(usize),
+    Broad,
+}
+
+fn probe_search_work(roots: &[PathBuf], follow: bool) -> SearchWork {
     const FILE_THRESHOLD: usize = 64;
     const ENTRY_THRESHOLD: usize = 256;
-
-    let mut file_count = roots.iter().filter(|path| path.is_file()).count();
-    if file_count > FILE_THRESHOLD || roots.len() > ENTRY_THRESHOLD {
-        return true;
+    // A single large file cannot be split between file workers. Count work
+    // outside the largest file before paying to start a parallel walk.
+    const PARALLEL_BYTES: u64 = 4 * 1024 * 1024;
+    let mut bytes = 0u64;
+    let mut largest = 0;
+    let mut file_count = 0;
+    let mut add_file = |len| {
+        file_count += 1;
+        bytes = bytes.saturating_add(len);
+        largest = largest.max(len);
+        file_count > FILE_THRESHOLD
+    };
+    if roots.len() > ENTRY_THRESHOLD {
+        return SearchWork::Broad;
     }
-    let mut pending = roots
-        .iter()
-        .filter(|path| path.is_dir())
-        .cloned()
-        .collect::<Vec<_>>();
-    let mut entry_count = 0_usize;
-    while let Some(directory) = pending.pop() {
-        let Ok(entries) = std::fs::read_dir(directory) else {
-            return true;
-        };
-        for entry in entries {
-            let Ok(entry) = entry else {
-                return true;
-            };
-            entry_count += 1;
-            let Ok(kind) = entry.file_type() else {
-                return true;
-            };
-            if kind.is_file() {
-                file_count += 1;
-            } else if kind.is_dir() {
-                pending.push(entry.path());
-            } else if follow && kind.is_symlink() {
-                return true;
-            }
-            if file_count > FILE_THRESHOLD || entry_count > ENTRY_THRESHOLD {
-                return true;
+    let mut pending = Vec::new();
+    for path in roots {
+        if let Ok(meta) = path.metadata() {
+            if meta.is_file() && add_file(meta.len()) {
+                return SearchWork::Broad;
+            } else if meta.is_dir() {
+                pending.push(path.clone());
             }
         }
     }
-    false
+    let mut entry_count = 0_usize;
+    while let Some(directory) = pending.pop() {
+        let Ok(entries) = std::fs::read_dir(directory) else {
+            return SearchWork::Broad;
+        };
+        for entry in entries {
+            let Ok(entry) = entry else {
+                return SearchWork::Broad;
+            };
+            entry_count += 1;
+            let Ok(kind) = entry.file_type() else {
+                return SearchWork::Broad;
+            };
+            if kind.is_file() {
+                if add_file(enumerated_file_len(&entry)) {
+                    return SearchWork::Broad;
+                }
+            } else if kind.is_dir() {
+                pending.push(entry.path());
+            } else if follow && kind.is_symlink() {
+                return SearchWork::Broad;
+            }
+            if entry_count > ENTRY_THRESHOLD {
+                return SearchWork::Broad;
+            }
+        }
+    }
+    if bytes - largest >= PARALLEL_BYTES {
+        SearchWork::FewLarge(file_count)
+    } else {
+        SearchWork::Serial
+    }
 }
 
 fn choose_thread_count(logical: usize, physical: usize, fast_storage: bool) -> usize {
@@ -1200,9 +1243,9 @@ fn parse_u64(value: &str, option: &str) -> Result<u64, ParseError> {
 #[cfg(test)]
 mod tests {
     use super::{
-        SearchOptions, StreamingSearchSink, WorkerMessage, build_matcher, choose_thread_count,
-        decode_line, flush_streaming_output_before_error, parse_request, send_worker_message,
-        should_search_parallel,
+        SearchOptions, SearchWork, StreamingSearchSink, WorkerMessage, build_matcher,
+        choose_thread_count, decode_line, flush_streaming_output_before_error, parse_request,
+        probe_search_work, send_worker_message,
     };
     use crate::native_scanner::{LineSink, NativeScanner, ScanControl, ScanLine, ScannerOptions};
     use crate::native_walker::WalkControl;
@@ -1321,9 +1364,25 @@ mod tests {
         for index in 0..64 {
             std::fs::write(root.join(format!("{index}.txt")), b"").unwrap();
         }
-        assert!(!should_search_parallel(std::slice::from_ref(&root), false));
+        let probe = || probe_search_work(std::slice::from_ref(&root), false);
+        assert_eq!(probe(), SearchWork::Serial);
+        #[cfg(windows)]
+        {
+            let grow = |name| {
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(root.join(name))
+                    .unwrap()
+                    .set_len(6 * 1024 * 1024)
+                    .unwrap()
+            };
+            grow("0.txt");
+            assert_eq!(probe(), SearchWork::Serial);
+            grow("1.txt");
+            assert_eq!(probe(), SearchWork::FewLarge(64));
+        }
         std::fs::write(root.join("64.txt"), b"").unwrap();
-        assert!(should_search_parallel(std::slice::from_ref(&root), false));
+        assert_eq!(probe(), SearchWork::Broad);
         std::fs::remove_dir_all(root).unwrap();
     }
 

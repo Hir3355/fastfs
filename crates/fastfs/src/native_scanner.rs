@@ -244,6 +244,7 @@ impl NativeScanner {
             return Ok(Some(result));
         }
         let quit_binary = self.options.binary_detection == BinaryDetection::Quit;
+        let ascii_anchor = matcher.required_ascii_case_pair();
         let mut first = true;
         let mut keep = 0;
         let mut chunk = READ_BUFFER_SIZE;
@@ -296,13 +297,26 @@ impl NativeScanner {
             } else {
                 0
             };
-            if quit_binary && memchr(0, &buf[keep..len]).is_some() {
+            let window = &buf[start..len];
+            // On a negative block one vectorized pass can rule out both
+            // a match and a NUL. Include the overlap for cross-read matches.
+            let mut check_binary = quit_binary;
+            let mut check_match = result.match_count == 0;
+            if check_match && let Some((lower, upper)) = ascii_anchor {
+                if quit_binary && memchr::memchr3(0, lower, upper, window).is_none() {
+                    check_binary = false;
+                    check_match = false;
+                } else if !quit_binary && memchr::memchr2(lower, upper, window).is_none() {
+                    check_match = false;
+                }
+            }
+            if check_binary && memchr(0, &buf[keep..len]).is_some() {
                 return Ok(Some(ScanResult {
                     binary: true,
                     ..Default::default()
                 }));
             }
-            if result.match_count == 0 && matcher.contains_literal_window(&buf[start..len]) {
+            if check_match && matcher.contains_literal_window(window) {
                 result.match_count = 1;
                 result.candidate_count = 1;
                 if !quit_binary {
@@ -1906,6 +1920,55 @@ mod tests {
     use std::io::{self, BufRead, BufReader, Cursor, Read, Seek, SeekFrom};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    #[test]
+    fn filename_prefilter_accepts_case_folds_and_late_binary() {
+        for (pattern, has_anchor, hit) in [
+            ("qfoo|qsink", true, "QſinK"),
+            // The only common letter has a non-ASCII fold: it isn't a
+            // necessary *ASCII byte* in a UTF-8 match.
+            ("sky|so", false, "ſo"),
+            ("ka|kb", false, "Kb"),
+            ("foo|bar", false, "FOO"),
+        ] {
+            let matcher = NativeMatcher::build(
+                pattern,
+                MatcherOptions {
+                    ignore_case: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(matcher.required_ascii_case_pair().is_some(), has_anchor);
+            for binary in [BinaryDetection::Quit, BinaryDetection::Text] {
+                let mut scanner = NativeScanner::new(ScannerOptions {
+                    mode: ScanMode::FilesWithMatches,
+                    binary_detection: binary,
+                    ..Default::default()
+                });
+                for (text, nul) in [(hit, false), (hit, true), ("miss", false), ("miss", true)] {
+                    let mut bytes = vec![b'!'; super::READ_BUFFER_SIZE - 1];
+                    bytes.extend_from_slice(text.as_bytes());
+                    bytes.resize(super::READ_BUFFER_SIZE + 512 * 1024 + 20, b'!');
+                    if nul {
+                        bytes.push(0)
+                    }
+                    let result = scanner
+                        .literal_file_match(
+                            &mut Cursor::new(bytes),
+                            &matcher,
+                            matcher.literal_overlap().unwrap(),
+                            None,
+                        )
+                        .unwrap()
+                        .unwrap();
+                    let suppressed = nul && binary == BinaryDetection::Quit;
+                    assert_eq!(result.binary, suppressed);
+                    assert_eq!(result.match_count, u64::from(text == hit && !suppressed));
+                }
+            }
+        }
+    }
 
     #[test]
     fn filename_literal_search_preserves_boundaries_binary_policy_and_unicode_folding() {
