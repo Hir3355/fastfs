@@ -5,7 +5,7 @@
     <Nullable>enable</Nullable>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <AssemblyName>FastFs.PowerShell</AssemblyName>
-    <Version>0.8.2</Version>
+    <Version>0.9.0</Version>
     <RootNamespace>FastFs.PowerShell</RootNamespace>
     <PowerShellHome Condition="'$(PowerShellHome)' == ''">C:\Program Files\PowerShell\7</PowerShellHome>
   </PropertyGroup>

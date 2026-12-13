@@ -3,6 +3,8 @@
 FastFs は、Rust のファイル操作を PowerShell プロセス内で実行する Windows 向けモジュールです。`fastfs` で Linux 風のファイル操作と高速なテキスト検索を使えるようになります。
 通常のコマンドとしてだけでなく、Claude Code や Codex などのコーディングエージェント向けツールとしても使えます。
 
+`fastfs --version` で使用中のバージョンを確認できます。各版の変更点は [変更履歴](CHANGELOG.md) を参照してください。
+
 ## インストール
 
 PowerShell 7.6以降が必要です。
