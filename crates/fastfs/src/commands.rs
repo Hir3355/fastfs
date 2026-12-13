@@ -8,6 +8,8 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 mod find_prefetch;
+#[cfg(target_arch = "x86_64")]
+mod simd;
 
 pub(crate) fn ls(args: &[String], emitter: &mut Emitter) {
     let mut show_all = false;
@@ -447,15 +449,12 @@ fn skip_lines<R: BufRead>(
             if available.is_empty() {
                 return Ok(false);
             }
-            // Iterator::count uses memchr's vectorized newline counter. Locate
-            // individual boundaries only in the final buffer containing the target.
-            let newlines = memchr_iter(b'\n', available).count() as u64;
-            if newlines < count {
-                count -= newlines;
-                (available.len(), false)
-            } else {
-                let position = newline_position(available, count as usize);
-                (position + 1, true)
+            match skip_in_buffer(available, count) {
+                Ok(end) => (end, true),
+                Err(left) => {
+                    count = left;
+                    (available.len(), false)
+                }
             }
         };
         reader.consume(consumed);
@@ -464,6 +463,23 @@ fn skip_lines<R: BufRead>(
         }
     }
     Ok(true)
+}
+
+// Return bytes consumed through the target LF or the remaining line count.
+fn skip_in_buffer(bytes: &[u8], count: u64) -> Result<usize, u64> {
+    debug_assert!(count > 0);
+    #[cfg(target_arch = "x86_64")]
+    if bytes.len() >= 512 && is_x86_feature_detected!("avx2") && is_x86_feature_detected!("popcnt")
+    {
+        // SAFETY: both required CPU features were detected at runtime.
+        return unsafe { simd::skip(bytes, count) };
+    }
+    let n = memchr_iter(b'\n', bytes).count() as u64;
+    if n < count {
+        Err(count - n)
+    } else {
+        Ok(newline_position(bytes, count as usize) + 1)
+    }
 }
 
 fn newline_position(mut bytes: &[u8], mut ordinal: usize) -> usize {
@@ -999,8 +1015,8 @@ fn wildcard_matches_text(pattern: &[char], value: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        SedLineRange, emit_reader_lines, parse_sed_print_script, skip_lines, touch_path,
-        wildcard_matches,
+        SedLineRange, emit_reader_lines, parse_sed_print_script, skip_in_buffer, skip_lines,
+        touch_path, wildcard_matches,
     };
     use crate::wire::Emitter;
     use std::ffi::c_void;
@@ -1097,6 +1113,26 @@ mod tests {
             emit_reader_lines(&mut reader, None, &mut emitter).unwrap();
             emitter.finish();
             assert_eq!(lines, expected, "capacity={capacity}");
+        }
+    }
+
+    #[test]
+    fn sed_skip_finds_each_newline_at_every_vector_alignment() {
+        let mut data = vec![b'x'; 1087];
+        for i in (0..data.len()).step_by(13) {
+            data[i] = b'\n';
+        }
+        data[96..224].fill(b'\n');
+        for start in 0..32 {
+            let bytes = &data[start..];
+            let mut count = 0;
+            for (i, &b) in bytes.iter().enumerate() {
+                if b == b'\n' {
+                    count += 1;
+                    assert_eq!(skip_in_buffer(bytes, count), Ok(i + 1));
+                }
+            }
+            assert_eq!(skip_in_buffer(bytes, count + 3), Err(3));
         }
     }
 
