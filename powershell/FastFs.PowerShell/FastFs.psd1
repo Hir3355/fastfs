@@ -1,7 +1,7 @@
 @{
     RootModule = 'FastFs.psm1'
     NestedModules = @('FastFs.PowerShell.dll')
-    ModuleVersion = '0.8.1'
+    ModuleVersion = '0.8.2'
     GUID = 'd44bd8c8-2398-4bf4-9f57-aaf3d850bb72'
     Author = 'FastFs contributors'
     CompanyName = 'Community'
