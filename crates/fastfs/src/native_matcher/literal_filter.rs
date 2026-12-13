@@ -51,7 +51,13 @@ impl Filter {
 
     pub(super) fn first(self, w: &[u8]) -> Option<usize> {
         // SAFETY: construction requires runtime AVX2 support.
-        unsafe { self.next(w) }
+        unsafe {
+            if self.a == self.b {
+                self.next::<false>(w)
+            } else {
+                self.next::<true>(w)
+            }
+        }
     }
 
     pub(super) fn can_skip(self, w: &[u8], max_len: usize, matcher: &NativeMatcher) -> bool {
@@ -83,7 +89,7 @@ impl Filter {
     // Keep calls to the verifier out of the loop so that the pattern bytes
     // stay in vector registers. Every returned offset is a NUL or a candidate.
     #[target_feature(enable = "avx2")]
-    unsafe fn next(self, w: &[u8]) -> Option<usize> {
+    unsafe fn next<const DUAL: bool>(self, w: &[u8]) -> Option<usize> {
         let [a, b, c] = self.a.map(|b| _mm256_set1_epi8(b as i8));
         let [d, e, f] = self.b.map(|b| _mm256_set1_epi8(b as i8));
         let fold = _mm256_set1_epi8(32);
@@ -108,24 +114,32 @@ impl Filter {
                 _mm256_cmpeq_epi8(x, a),
                 _mm256_and_si256(_mm256_cmpeq_epi8(y, b), _mm256_cmpeq_epi8(z, c)),
             );
-            let right = _mm256_and_si256(
-                _mm256_cmpeq_epi8(x, d),
-                _mm256_and_si256(_mm256_cmpeq_epi8(y, e), _mm256_cmpeq_epi8(z, f)),
-            );
-            let mask =
-                _mm256_movemask_epi8(_mm256_or_si256(nul, _mm256_or_si256(left, right))) as u32;
+            let candidates = if DUAL {
+                let right = _mm256_and_si256(
+                    _mm256_cmpeq_epi8(x, d),
+                    _mm256_and_si256(_mm256_cmpeq_epi8(y, e), _mm256_cmpeq_epi8(z, f)),
+                );
+                _mm256_or_si256(left, right)
+            } else {
+                left
+            };
+            let mask = _mm256_movemask_epi8(_mm256_or_si256(nul, candidates)) as u32;
             if mask != 0 {
                 return Some(i + mask.trailing_zeros() as usize);
             }
             i += 32;
         }
+        let tail = &w[i..];
+        if let Some(j) = tail.windows(3).position(|s| {
+            s[0] == 0
+                || s.eq_ignore_ascii_case(&self.a)
+                || (DUAL && s.eq_ignore_ascii_case(&self.b))
+        }) {
+            return Some(i + j);
+        }
         // Last two bytes cannot begin a triple but may still contain NUL.
-        (i..w.len()).find(|&j| {
-            w[j] == 0
-                || w.get(j..j + 3).is_some_and(|s| {
-                    s.eq_ignore_ascii_case(&self.a) || s.eq_ignore_ascii_case(&self.b)
-                })
-        })
+        let last = w.len().saturating_sub(2);
+        w[last..].iter().position(|&b| b == 0).map(|j| last + j)
     }
 }
 
@@ -133,6 +147,33 @@ impl Filter {
 mod tests {
     use super::*;
     use crate::native_matcher::MatcherOptions;
+
+    #[test]
+    fn single_and_dual_filters_cover_vector_edges_and_short_tails() {
+        if !is_x86_feature_detected!("avx2") {
+            return;
+        }
+        for b in [*b"abc", *b"xyz"] {
+            let filter = Filter { a: *b"abc", b };
+            for len in 0..=100 {
+                let mut bytes = vec![b'!'; len];
+                assert_eq!(filter.first(&bytes), None);
+                for hit in [b"\0".as_slice(), b"AbC", b"xYz"] {
+                    for end in hit.len()..=len {
+                        let at = end - hit.len();
+                        bytes[at..end].copy_from_slice(hit);
+                        let found = hit != b"xYz" || b == *b"xyz";
+                        assert_eq!(
+                            filter.first(&bytes),
+                            found.then_some(at),
+                            "len={len}, at={at}"
+                        );
+                        bytes[at..end].fill(b'!');
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn filter_never_discards_a_hit_or_nul_at_any_alignment() {

@@ -389,6 +389,7 @@ fn build_scanner(options: &SearchOptions) -> NativeScanner {
 
 fn scanner_options(options: &SearchOptions) -> ScannerOptions {
     ScannerOptions {
+        line_number: options.line_number && !options.count && !options.files_with_matches,
         before_context: options.before_context,
         after_context: options.after_context,
         max_matches: options.max_count,
@@ -869,7 +870,7 @@ where
         }
         Ok(r)
     } else {
-        scanner.scan_reader(file, matcher, sink, stopped)
+        scanner.scan_input(file, hints.len, matcher, sink, stopped)
     }
 }
 

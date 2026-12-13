@@ -11,10 +11,11 @@ use std::collections::VecDeque;
 use std::io::{self, BufRead, BufReader, Cursor, Read, Seek, SeekFrom};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use memchr::{memchr, memchr_iter, memrchr};
+use memchr::{memchr, memrchr};
 
 use crate::native_matcher::LineMatcher;
 
+mod newlines;
 #[cfg(windows)]
 mod parallel_file;
 
@@ -47,6 +48,7 @@ pub(crate) enum ScanMode {
 /// Search controls independent of the command-line parser.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct ScannerOptions {
+    pub line_number: bool,
     pub before_context: usize,
     pub after_context: usize,
     pub max_matches: Option<u64>,
@@ -57,11 +59,22 @@ pub(crate) struct ScannerOptions {
 impl Default for ScannerOptions {
     fn default() -> Self {
         Self {
+            line_number: true,
             before_context: 0,
             after_context: 0,
             max_matches: None,
             binary_detection: BinaryDetection::Quit,
             mode: ScanMode::Standard,
+        }
+    }
+}
+
+impl ScannerOptions {
+    fn skipped_lines(self, bytes: &[u8]) -> u64 {
+        if self.line_number {
+            newlines::count(bytes)
+        } else {
+            0
         }
     }
 }
@@ -372,11 +385,23 @@ impl NativeScanner {
         Ok(Some(result))
     }
 
-    /// Scans one reader. The generic matcher and sink keep the hot path
-    /// statically dispatched; no per-line trait-object call is required.
-    pub(crate) fn scan_reader<R, M, S>(
+    #[cfg(test)]
+    fn scan_reader<R: Read + Seek, M: LineMatcher, S: LineSink>(
         &mut self,
         reader: R,
+        matcher: &M,
+        sink: &mut S,
+        cancelled: Option<&AtomicBool>,
+    ) -> io::Result<ScanResult> {
+        self.scan_input(reader, 0, matcher, sink, cancelled)
+    }
+
+    /// Scans one reader. The generic matcher and sink keep the hot path
+    /// statically dispatched; no per-line trait-object call is required.
+    pub(crate) fn scan_input<R, M, S>(
+        &mut self,
+        reader: R,
+        size_hint: u64,
         matcher: &M,
         sink: &mut S,
         cancelled: Option<&AtomicBool>,
@@ -420,38 +445,28 @@ impl NativeScanner {
             };
         }
 
-        match self.read_whole_file(&mut source, cancelled)? {
-            WholeFileRead::Compressed(kind) => {
+        match self.read_whole_file(&mut source.inner, size_hint, cancelled)? {
+            WholeFileRead::Compressed(kind, used) => {
                 // Reuse the normal first read for detection: ordinary files do
                 // not pay for an extra allocation, read, or seek. Restore the
                 // reusable buffer even if decoding fails or the sink stops.
                 let replay = std::mem::take(&mut self.file_buffer);
-                let input = Cursor::new(replay.as_slice()).chain(source);
+                let input = Cursor::new(&replay[..used]).chain(source);
                 let outcome =
                     self.scan_compressed_reader(kind, input, matcher, sink, cancelled, result);
                 self.file_buffer = replay;
                 outcome
             }
-            WholeFileRead::Complete => {
-                let (encoding, bom_len) = detect_encoding(&self.file_buffer);
-                match encoding {
+            WholeFileRead::Complete(used) => {
+                let replay = std::mem::take(&mut self.file_buffer);
+                let (encoding, bom_len) = detect_encoding(&replay[..used]);
+                let bytes = &replay[bom_len..used];
+                let outcome = match encoding {
                     InputEncoding::Utf8 => {
-                        let replay = std::mem::take(&mut self.file_buffer);
-                        let outcome = self.scan_block_bytes(
-                            &replay[bom_len..],
-                            matcher,
-                            sink,
-                            cancelled,
-                            result,
-                        );
-                        self.file_buffer = replay;
-                        outcome
+                        self.scan_block_bytes(bytes, matcher, sink, cancelled, result)
                     }
                     InputEncoding::Utf16Le | InputEncoding::Utf16Be => {
-                        let replay = std::mem::take(&mut self.file_buffer);
-                        let mut cursor = Cursor::new(replay);
-                        cursor.set_position(u64::try_from(bom_len).unwrap_or(u64::MAX));
-                        let buffered = BufReader::with_capacity(READ_BUFFER_SIZE, cursor);
+                        let buffered = Cursor::new(bytes);
                         let endian = if encoding == InputEncoding::Utf16Le {
                             Utf16Endian::Little
                         } else {
@@ -459,7 +474,9 @@ impl NativeScanner {
                         };
                         self.scan_utf16_stream(buffered, endian, matcher, sink, cancelled, result)
                     }
-                }
+                };
+                self.file_buffer = replay;
+                outcome
             }
             WholeFileRead::Binary => Ok(ScanResult {
                 binary: true,
@@ -469,28 +486,27 @@ impl NativeScanner {
                 cancelled: true,
                 ..result
             }),
-            WholeFileRead::TooLarge => {
+            WholeFileRead::TooLarge(used) => {
                 let mut replay = std::mem::take(&mut self.file_buffer);
+                replay.truncate(used);
                 let (encoding, _) = detect_encoding(&replay);
                 if encoding == InputEncoding::Utf8
                     && self.options.binary_detection == BinaryDetection::Quit
                 {
                     // The prefix was already checked during read_whole_file.
                     // Reuse its allocation for larger, cancellable reads.
-                    let tail_has_nul = match stream_contains_nul(
-                        &mut source,
-                        &mut replay[..512 * 1024],
-                        cancelled,
-                    ) {
-                        Ok(found) => found,
-                        Err(_error) if is_cancelled(cancelled) => {
-                            return Ok(ScanResult {
-                                cancelled: true,
-                                ..result
-                            });
-                        }
-                        Err(error) => return Err(error),
-                    };
+                    replay.resize(512 * 1024, 0);
+                    let tail_has_nul =
+                        match stream_contains_nul(&mut source, &mut replay, cancelled) {
+                            Ok(found) => found,
+                            Err(_error) if is_cancelled(cancelled) => {
+                                return Ok(ScanResult {
+                                    cancelled: true,
+                                    ..result
+                                });
+                            }
+                            Err(error) => return Err(error),
+                        };
                     if tail_has_nul {
                         return Ok(ScanResult {
                             binary: true,
@@ -632,20 +648,27 @@ impl NativeScanner {
     fn read_whole_file<R>(
         &mut self,
         mut reader: R,
+        size_hint: u64,
         cancelled: Option<&AtomicBool>,
     ) -> io::Result<WholeFileRead>
     where
         R: Read,
     {
-        self.file_buffer.clear();
+        // Keep initialized storage across files. Only the prefix ending at
+        // 'used' belongs to this input, even after a short read or an error.
+        let mut used = 0usize;
+        let hint = size_hint.min(MAX_BLOCK_BYTES as u64) as usize;
+        let buf = &mut self.file_buffer;
+        if buf.len() < READ_BUFFER_SIZE {
+            buf.resize(READ_BUFFER_SIZE, 0);
+        }
         let mut encoding = None;
-        let mut binary_checked_until = 0;
         loop {
             if is_cancelled(cancelled) {
                 return Ok(WholeFileRead::Cancelled);
             }
-            let start = self.file_buffer.len();
-            let remaining = MAX_BLOCK_BYTES.saturating_add(1).saturating_sub(start);
+            let start = used;
+            let remaining = MAX_BLOCK_BYTES + 1 - start;
             // Preserve the 64 KiB first read for source trees, then amortize
             // ReadFile calls for large files. Cancellation is checked between
             // reads and the existing whole-file size cap is unchanged.
@@ -653,55 +676,58 @@ impl NativeScanner {
                 .saturating_mul(2)
                 .clamp(READ_BUFFER_SIZE, self.file_read_limit);
             let request = remaining.min(chunk_size);
-            if request == 0 {
-                return Ok(WholeFileRead::TooLarge);
-            }
-            self.file_buffer.resize(start + request, 0);
-            let read = match reader.read(&mut self.file_buffer[start..]) {
+            let next = if start < buf.len() {
+                let end = (start + request).min(buf.len());
+                reader.read(&mut buf[start..end])
+            } else {
+                // File::read_buf can fill spare capacity without first zeroing
+                // it. Use the stable, bounded read_to_end adapter to reach it.
+                // Allow one byte past the hint; only a real EOF ends the scan.
+                let limit = if start <= hint {
+                    buf.reserve_exact(hint + 1 - start);
+                    request.min(hint + 1 - start)
+                } else {
+                    buf.reserve(request);
+                    request
+                };
+                reader.by_ref().take(limit as u64).read_to_end(buf)
+            };
+            let read = match next {
                 Ok(read) => read,
                 Err(_error) if is_cancelled(cancelled) => return Ok(WholeFileRead::Cancelled),
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
                 Err(error) => return Err(error),
             };
-            if read == 0 {
-                self.file_buffer.truncate(start);
-                if self.options.binary_detection == BinaryDetection::Quit && encoding.is_none() {
-                    let (detected, bom_len) = detect_encoding(&self.file_buffer);
-                    if detected == InputEncoding::Utf8
-                        && memchr(b'\0', &self.file_buffer[bom_len..]).is_some()
-                    {
-                        self.file_buffer.clear();
-                        return Ok(WholeFileRead::Binary);
-                    }
-                }
-                return Ok(WholeFileRead::Complete);
-            }
-            self.file_buffer.truncate(start + read);
+            used += read;
+            let bytes = &buf[..used];
             if start < 6
-                && let Some(kind) = crate::compression::detect(&self.file_buffer)
+                && read != 0
+                && let Some(kind) = crate::compression::detect(bytes)
             {
-                return Ok(WholeFileRead::Compressed(kind));
+                return Ok(WholeFileRead::Compressed(kind, used));
             }
             if self.options.binary_detection == BinaryDetection::Quit {
-                if encoding.is_none() && self.file_buffer.len() >= 3 {
-                    let (detected, bom_len) = detect_encoding(&self.file_buffer);
+                if encoding.is_none() && (used >= 3 || read == 0) {
+                    let (detected, bom_len) = detect_encoding(bytes);
                     encoding = Some(detected);
-                    if detected == InputEncoding::Utf8 {
-                        if memchr(b'\0', &self.file_buffer[bom_len..]).is_some() {
-                            self.file_buffer.clear();
-                            return Ok(WholeFileRead::Binary);
-                        }
-                        binary_checked_until = self.file_buffer.len();
-                    }
-                } else if encoding == Some(InputEncoding::Utf8) {
-                    if memchr(b'\0', &self.file_buffer[binary_checked_until..]).is_some() {
-                        self.file_buffer.clear();
+                    if detected == InputEncoding::Utf8 && memchr(0, &bytes[bom_len..]).is_some() {
                         return Ok(WholeFileRead::Binary);
                     }
-                    binary_checked_until = self.file_buffer.len();
+                } else if encoding == Some(InputEncoding::Utf8)
+                    && memchr(0, &bytes[start..]).is_some()
+                {
+                    return Ok(WholeFileRead::Binary);
                 }
             }
-            if self.file_buffer.len() > MAX_BLOCK_BYTES {
-                return Ok(WholeFileRead::TooLarge);
+            if read == 0 {
+                return Ok(WholeFileRead::Complete(used));
+            }
+            // A known large file can stream immediately after the header and
+            // binary probe. Unknown or stale sizes still have a hard cap.
+            if used > MAX_BLOCK_BYTES
+                || (used >= READ_BUFFER_SIZE && size_hint > MAX_BLOCK_BYTES as u64)
+            {
+                return Ok(WholeFileRead::TooLarge(used));
             }
         }
     }
@@ -872,8 +898,7 @@ impl NativeScanner {
                 if line_start < at {
                     return Ok(result);
                 }
-                let skipped = u64::try_from(memchr_iter(b'\n', &haystack[at..line_start]).count())
-                    .unwrap_or(u64::MAX);
+                let skipped = self.options.skipped_lines(&haystack[at..line_start]);
                 (
                     line_start,
                     haystack.len(),
@@ -881,8 +906,7 @@ impl NativeScanner {
                 )
             } else {
                 let between = &haystack[at..found.start];
-                let skipped =
-                    u64::try_from(memchr_iter(b'\n', between).count()).unwrap_or(u64::MAX);
+                let skipped = self.options.skipped_lines(between);
                 let line_start = memrchr(b'\n', between)
                     .map(|offset| at + offset + 1)
                     .unwrap_or(at);
@@ -976,9 +1000,7 @@ impl NativeScanner {
                         .map(|offset| offset + 1)
                         .unwrap_or(0);
                     if line_start >= at {
-                        let skipped_lines =
-                            u64::try_from(memchr_iter(b'\n', &haystack[at..line_start]).count())
-                                .unwrap_or(u64::MAX);
+                        let skipped_lines = self.options.skipped_lines(&haystack[at..line_start]);
                         if matches.len() == MAX_COLLECTED_BLOCK_MATCHES {
                             return Ok(BlockMatchCollection {
                                 matches,
@@ -997,8 +1019,7 @@ impl NativeScanner {
             }
 
             let between = &haystack[at..found.start];
-            let skipped_lines =
-                u64::try_from(memchr_iter(b'\n', between).count()).unwrap_or(u64::MAX);
+            let skipped_lines = self.options.skipped_lines(between);
             let line_number = next_line_number.saturating_add(skipped_lines);
             let line_start = memrchr(b'\n', between)
                 .map(|offset| at + offset + 1)
@@ -1057,9 +1078,9 @@ impl NativeScanner {
         let mut groups: Vec<OutputGroup> = Vec::with_capacity(selected);
         for matched in matches.iter().take(selected) {
             let start = context_start(haystack, matched.line_start, self.options.before_context);
-            let preceding =
-                u64::try_from(memchr_iter(b'\n', &haystack[start..matched.line_start]).count())
-                    .unwrap_or(u64::MAX);
+            let preceding = self
+                .options
+                .skipped_lines(&haystack[start..matched.line_start]);
             let start_line_number = matched.line_number.saturating_sub(preceding);
             let end = context_end(haystack, matched.line_full_end, self.options.after_context);
             if let Some(last) = groups.last_mut()
@@ -1409,11 +1430,11 @@ fn detect_encoding(bytes: &[u8]) -> (InputEncoding, usize) {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum WholeFileRead {
-    Compressed(crate::compression::Compression),
-    Complete,
+    Compressed(crate::compression::Compression, usize),
+    Complete(usize),
     Binary,
     Cancelled,
-    TooLarge,
+    TooLarge(usize),
 }
 
 /// Return output at frame boundaries before looking at the following frame.
@@ -1717,17 +1738,32 @@ fn literal_skip(
     if buf.len() < 256 {
         return Ok(0);
     }
-    let mut stop = matcher.find_at(buf, 0).map_or(buf.len(), |m| m.start);
-    if options.binary_detection == BinaryDetection::Quit {
-        stop = memchr(0, &buf[..stop]).unwrap_or(stop);
-    }
-    let Some(last) = memrchr(b'\n', &buf[..stop]) else {
-        return Ok(0);
+    let stop = matcher.find_at(buf, 0).map_or(buf.len(), |m| m.start);
+    let skip_before = |end: usize| {
+        memrchr(b'\n', &buf[..end]).map_or(0, |last| {
+            context_start(buf, last + 1, options.before_context)
+        })
     };
-    let skip = context_start(buf, last + 1, options.before_context);
-    let lines = memchr_iter(b'\n', &buf[..skip]).count();
+    let mut skip = skip_before(stop);
+    let lines = if !options.line_number {
+        if options.binary_detection == BinaryDetection::Quit
+            && let Some(nul) = memchr(0, &buf[..skip])
+        {
+            skip = skip_before(nul);
+        }
+        // A gap, regardless of its length, separates context groups.
+        u64::from(skip != 0)
+    } else if options.binary_detection == BinaryDetection::Text {
+        newlines::count(&buf[..skip])
+    } else if let Some(n) = newlines::count_text(&buf[..skip]) {
+        n
+    } else {
+        // Leave the binary line to the normal reader, preserving its context.
+        skip = skip_before(memchr(0, &buf[..skip]).unwrap());
+        newlines::count(&buf[..skip])
+    };
     reader.consume(skip);
-    Ok(lines as u64)
+    Ok(lines)
 }
 
 fn read_utf8_logical_line<R: BufRead>(
@@ -2231,6 +2267,12 @@ mod tests {
             for options in [
                 ScannerOptions::default(),
                 ScannerOptions {
+                    line_number: false,
+                    before_context: 3,
+                    after_context: 2,
+                    ..Default::default()
+                },
+                ScannerOptions {
                     before_context: 3,
                     after_context: 2,
                     ..Default::default()
@@ -2256,6 +2298,13 @@ mod tests {
                     let result = NativeScanner::new(options)
                         .scan_utf8_stream(reader, &matcher, &mut sink, None, Default::default())
                         .unwrap();
+                    if !options.line_number {
+                        for event in &mut sink.events {
+                            if let Event::Match(n, _) | Event::Context(n, _) = event {
+                                *n = 0;
+                            }
+                        }
+                    }
                     (result, sink.events)
                 };
                 // Always below the block probe threshold.
@@ -3066,6 +3115,55 @@ mod tests {
         let (result, sink) = scan(ScannerOptions::default(), b"hi \xFF\nother\n", &matcher);
         assert_eq!(result.match_count, 1);
         assert_eq!(sink.events, vec![Event::Match(1, "hi �".to_owned())]);
+    }
+
+    #[test]
+    fn reused_storage_never_exposes_the_previous_input() {
+        let matcher = NeedleSet::new(&["hit"]);
+        let mut scanner = NativeScanner::default();
+        let mut long = vec![b'\n'; super::READ_BUFFER_SIZE * 3];
+        long.extend_from_slice(b"hit\n");
+        let zipped = compress(b"hit\n");
+        for (data, expected, binary) in [
+            (long.as_slice(), 1, false),
+            (b"x\0", 0, true),
+            (b"x", 0, false),
+            (b"", 0, false),
+            (b"\xff\xfeh\0i\0t\0", 1, false),
+            (zipped.as_slice(), 1, false),
+            (b"\x28", 0, false),
+            (b"hit", 1, false),
+        ] {
+            let mut sink = RecordingSink::default();
+            let result = scanner
+                .scan_reader(Cursor::new(data), &matcher, &mut sink, None)
+                .unwrap();
+            assert_eq!((result.match_count, result.binary), (expected, binary));
+            assert_eq!(sink.events.len() as u64, expected);
+        }
+    }
+
+    #[test]
+    fn size_hint_does_not_limit_reads_or_hide_late_binary_data() {
+        let mut bytes = vec![b'\n'; 3 * super::READ_BUFFER_SIZE];
+        bytes.extend_from_slice(b"hit");
+        let matcher = NeedleSet::new(&["hit"]);
+        let mut scanner = NativeScanner::default();
+        for hint in [1, 65536, 65537, 131072, 400000, u64::MAX] {
+            let mut sink = RecordingSink::default();
+            scanner
+                .scan_input(Cursor::new(&bytes), hint, &matcher, &mut sink, None)
+                .unwrap();
+            let last_line = (3 * super::READ_BUFFER_SIZE + 1) as u64;
+            assert_eq!(sink.events, [Event::Match(last_line, "hit".into())]);
+        }
+        bytes.push(0);
+        let mut sink = RecordingSink::default();
+        let result = scanner
+            .scan_input(Cursor::new(bytes), u64::MAX, &matcher, &mut sink, None)
+            .unwrap();
+        assert!(result.binary);
+        assert!(sink.events.is_empty());
     }
 
     #[test]
