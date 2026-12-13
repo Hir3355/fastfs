@@ -531,6 +531,31 @@ fn emit_reader_lines<R: BufRead>(
             return Ok(());
         }
         let mut offset = 0;
+        // Validate complete lines together. Keep a split code point in
+        // pending until its line ends; invalid blocks use the lossy path.
+        if remaining.is_none()
+            && available.len() >= 512
+            && let Some(last) = memchr::memrchr(b'\n', available)
+        {
+            if !pending.is_empty() {
+                let end = memchr(b'\n', available).expect("block contains a newline");
+                pending.extend_from_slice(&available[..end]);
+                let bytes = pending.strip_suffix(b"\r").unwrap_or(&pending);
+                if !emitter.text(&String::from_utf8_lossy(bytes)) {
+                    return Ok(());
+                }
+                pending.clear();
+                offset = end + 1;
+            }
+            if let Ok(lines) = std::str::from_utf8(&available[offset..last + 1]) {
+                for line in lines.lines() {
+                    if !emitter.text(line) {
+                        return Ok(());
+                    }
+                }
+                offset = last + 1;
+            }
+        }
         while let Some(end) = memchr(b'\n', &available[offset..]) {
             let end = offset + end;
             let bytes = if pending.is_empty() {
@@ -1053,6 +1078,25 @@ mod tests {
             emit_reader_lines(&mut Cursor::new(data), None, &mut emitter).unwrap();
             emitter.finish();
             assert_eq!(lines, expected);
+        }
+    }
+
+    #[test]
+    fn bulk_reader_preserves_split_unicode_crlf_and_invalid_bytes() {
+        let mut data = "日本語\r\n\nabc🦀\n".repeat(900).into_bytes();
+        data.extend_from_slice(b"\xff\xfe\r\nlast\r");
+        let expected: Vec<_> = String::from_utf8_lossy(&data)
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        for capacity in [511, 512, 513, 1021, 65536] {
+            let mut reader = BufReader::with_capacity(capacity, data.as_slice());
+            let mut lines: Vec<String> = Vec::new();
+            let mut emitter =
+                Emitter::new(collect_lines, (&mut lines as *mut Vec<String>).cast(), None);
+            emit_reader_lines(&mut reader, None, &mut emitter).unwrap();
+            emitter.finish();
+            assert_eq!(lines, expected, "capacity={capacity}");
         }
     }
 
