@@ -55,4 +55,4 @@ fastfs sed -n '10,20p' .\memo.txt
 fastfs rg -n 'TODO' .\src
 ```
 
-[PowerShell と CLI の使い方](docs/powershell.md) | [速度比較](docs/releases/v0.9.1.md) | [変更履歴](CHANGELOG.md)
+[PowerShell と CLI の使い方](docs/powershell.md) | [rg の速度比較（0.7.0 と 0.9.1）](docs/releases/v0.9.1.md#fastfs-rg-の速度比較) | [変更履歴](CHANGELOG.md)

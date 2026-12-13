@@ -74,12 +74,15 @@ pwsh -NoProfile -File .\uninstall.ps1
 
 MCP の登録も削除する場合は、登録先に合わせて `codex mcp remove fastfs` または `claude mcp remove --scope user fastfs` を実行します。
 
-## PowerShell モジュールの速度比較
+## PowerShell モジュールの速度比較（FastFs 0.7.0）
+
+以下は 0.7.0 リリース時の測定結果です。
+0.9.1 の検索速度は [`rg` の速度比較（0.7.0 と 0.9.1）](releases/v0.9.1.md#fastfs-rg-の速度比較) を参照してください。
 
 i7-14700KF、PowerShell 7.6.3、.NET 10.0.9で、モジュール読込を除外し、ウォームアップ後の実行時間の中央値を比較しています。
 Rustなどのビルドと重なった計測は除外して再測定しています。
 
-| 処理 | FastFs | 比較対象 | 速い方 |
+| 処理 | FastFs 0.7.0 | 比較対象 | 速い方 |
 | --- | ---: | ---: | --- |
 | 2,000件の一覧を文字列化 | 55.60 ms | PowerShell：392.56 ms | FastFs（7.06倍） |
 | 2,000ファイルから名前で1,000件を抽出 | 6.28 ms | PowerShell：26.64 ms | FastFs（4.24倍） |
