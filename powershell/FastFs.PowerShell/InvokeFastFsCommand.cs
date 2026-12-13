@@ -197,6 +197,11 @@ public sealed class InvokeFastFsCommand : PSCmdlet, IDisposable
 
     protected override void EndProcessing()
     {
+        if (RawArguments is ["--version"])
+        {
+            WriteObject($"fastfs {NativeMethods.Version}");
+            return;
+        }
         var command = NormalizeCommand(Command);
         if (command == "rg" && (_textInputMode || _ignorePipelineText || MyInvocation.ExpectingInput)
             && _pipelineOperands is null)

@@ -34,6 +34,14 @@ Set-Content -LiteralPath (Join-Path $fixtureRoot 'two.log') -Value 'log' -Encodi
 
 Import-Module $moduleManifest -Force
 
+$expectedVersion = (Import-PowerShellDataFile -LiteralPath $moduleManifest).ModuleVersion
+$cliVersion = & (Join-Path $projectRoot 'dist\FastFs\fastfs.exe') --version
+$assemblyVersion = [FastFs.PowerShell.InvokeFastFsCommand].Assembly.GetName().Version.ToString(3)
+if ($LASTEXITCODE -ne 0 -or $cliVersion -cne "fastfs $expectedVersion" -or
+    (fastfs --version) -cne $cliVersion -or $assemblyVersion -cne $expectedVersion) {
+    throw 'CLI、Rust DLL、PowerShell モジュールのバージョンが一致しません'
+}
+
 $listing = @(fastfs ls $fixtureRoot)
 if ($listing.Count -ne 2 -or $listing[0].GetType().FullName -ne 'FastFs.PowerShell.FastFsEntry') {
     throw 'ls の結果が不正です'

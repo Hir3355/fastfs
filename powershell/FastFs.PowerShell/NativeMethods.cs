@@ -51,6 +51,13 @@ internal static class NativeMethods
     [DllImport("fastfs", EntryPoint = "fastfs_abi_version", CallingConvention = CallingConvention.Winapi)]
     private static extern uint GetAbiVersion();
 
+    [DllImport("fastfs", EntryPoint = "fastfs_version", CallingConvention = CallingConvention.Winapi)]
+    private static extern IntPtr GetVersionPointer();
+
+    // The Rust library owns this static NUL-terminated string.
+    internal static string Version => Marshal.PtrToStringUTF8(GetVersionPointer())
+        ?? throw new BadImageFormatException("fastfs.dll のバージョンを取得できません");
+
     [DllImport("fastfs", EntryPoint = "fastfs_execute_v3", CallingConvention = CallingConvention.Winapi)]
     private static extern int ExecuteV3(
         byte[] request,

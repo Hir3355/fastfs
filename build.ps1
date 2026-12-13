@@ -7,9 +7,19 @@ param(
 $ErrorActionPreference = 'Stop'
 $projectRoot = $PSScriptRoot
 $rustProfile = if ($Configuration -eq 'Release') { 'release' } else { 'debug' }
-$cargoArguments = @('build', '--package', 'fastfs')
+$cargoArguments = @('build', '--locked', '--package', 'fastfs')
 if ($Configuration -eq 'Release') {
     $cargoArguments += '--release'
+}
+
+$powerShellProject = Join-Path $projectRoot 'powershell\FastFs.PowerShell\FastFs.PowerShell.csproj'
+$manifest = Import-PowerShellDataFile -LiteralPath (Join-Path $projectRoot 'powershell\FastFs.PowerShell\FastFs.psd1')
+$projectVersion = ([xml][IO.File]::ReadAllText($powerShellProject)).Project.PropertyGroup.Version
+$metadata = & cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json
+if ($LASTEXITCODE -ne 0) { throw 'Cargo のバージョン情報を取得できませんでした' }
+$rustVersion = ($metadata.packages | Where-Object name -eq 'fastfs').version
+if (!$rustVersion -or $rustVersion -cne $manifest.ModuleVersion -or $rustVersion -cne $projectVersion) {
+    throw "FastFs のバージョンが一致しません: Cargo=$rustVersion, psd1=$($manifest.ModuleVersion), csproj=$projectVersion"
 }
 
 & cargo @cargoArguments
@@ -18,7 +28,6 @@ if ($LASTEXITCODE -ne 0) {
 }
 
 $powerShellHome = Split-Path -Parent (Get-Process -Id $PID).Path
-$powerShellProject = Join-Path $projectRoot 'powershell\FastFs.PowerShell\FastFs.PowerShell.csproj'
 & dotnet build $powerShellProject '--configuration' $Configuration "-p:PowerShellHome=$powerShellHome"
 if ($LASTEXITCODE -ne 0) {
     throw "dotnet build が終了コード $LASTEXITCODE で失敗しました"
