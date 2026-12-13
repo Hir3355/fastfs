@@ -707,11 +707,11 @@ fn find_root(
             }
         };
 
-        let matches = entry
-            .file_name()
-            .to_str()
-            .is_some_and(|name| pattern.is_match(name))
-            && matches_file_type(file_type, kind_filter);
+        let matches = matches_file_type(file_type, kind_filter)
+            && entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| pattern.is_match(name));
         let descend = file_type.is_dir() && !file_type.is_symlink();
         if !matches && !descend {
             continue;
