@@ -302,11 +302,14 @@ impl NativeScanner {
             // a match and a NUL. Include the overlap for cross-read matches.
             let mut check_binary = quit_binary;
             let mut check_match = result.match_count == 0;
-            if check_match && let Some((lower, upper)) = ascii_anchor {
-                if quit_binary && memchr::memchr3(0, lower, upper, window).is_none() {
+            if check_match {
+                if quit_binary && matcher.can_skip_window(window) {
                     check_binary = false;
                     check_match = false;
-                } else if !quit_binary && memchr::memchr2(lower, upper, window).is_none() {
+                } else if !quit_binary
+                    && let Some((lower, upper)) = ascii_anchor
+                    && memchr::memchr2(lower, upper, window).is_none()
+                {
                     check_match = false;
                 }
             }

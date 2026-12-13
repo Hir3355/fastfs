@@ -19,6 +19,9 @@ use std::error::Error;
 use std::fmt;
 use std::sync::{Arc, OnceLock};
 
+#[cfg(target_arch = "x86_64")]
+mod literal_filter;
+
 const MAX_FAST_LITERALS: usize = 128;
 const MAX_FAST_LITERAL_BYTES: usize = 8 * 1024;
 
@@ -65,6 +68,8 @@ pub(crate) struct FastLiteralMatcher {
     max_match_bytes: usize,
     unicode_fold_leads: Vec<u8>,
     required_ascii: Option<u8>,
+    #[cfg(target_arch = "x86_64")]
+    filter: Option<literal_filter::Filter>,
     /// ASCII-only case folding is exact for an ASCII input prefix. A generic
     /// fallback preserves Unicode case-folding semantics after non-ASCII data.
     ascii_case_insensitive: bool,
@@ -128,14 +133,7 @@ impl NativeMatcher {
             && literals_are_fast(&literals)
         {
             if !case_insensitive {
-                return FastLiteralMatcher::new(
-                    literals,
-                    false,
-                    options.word_regexp,
-                    options.text,
-                    None,
-                )
-                .map(Self::Literal);
+                return FastLiteralMatcher::new(literals, options, None).map(Self::Literal);
             }
             if literals.iter().all(|literal| literal.is_ascii())
                 && (options.fixed_strings || !pattern.contains("(?"))
@@ -144,14 +142,7 @@ impl NativeMatcher {
                     prepare_hir(pattern, options.fixed_strings, true)?,
                     options,
                 ))?;
-                return FastLiteralMatcher::new(
-                    literals,
-                    true,
-                    options.word_regexp,
-                    options.text,
-                    Some(regex),
-                )
-                .map(Self::Literal);
+                return FastLiteralMatcher::new(literals, options, Some(regex)).map(Self::Literal);
             }
         }
 
@@ -204,6 +195,25 @@ impl NativeMatcher {
         }
     }
 
+    /// Reject a window only if it contains neither a possible match nor
+    /// a binary marker. Otherwise leave both decisions to the normal path.
+    pub(crate) fn can_skip_window(&self, window: &[u8]) -> bool {
+        // A single rare byte is cheaper than testing triples when absent.
+        // On dense input this probe stops almost immediately.
+        if let Some((a, b)) = self.required_ascii_case_pair()
+            && memchr::memchr3(0, a, b, window).is_none()
+        {
+            return true;
+        }
+        #[cfg(target_arch = "x86_64")]
+        if let Self::Literal(m) = self
+            && let Some(filter) = m.filter
+        {
+            return filter.can_skip(window, m.max_match_bytes, self);
+        }
+        false
+    }
+
     /// Find the first match at or after `at` in a complete search buffer.
     ///
     /// The caller owns binary detection for block searching. This avoids an
@@ -249,11 +259,13 @@ impl LineMatcher for NativeMatcher {
 impl FastLiteralMatcher {
     fn new(
         literals: Vec<Vec<u8>>,
-        ascii_case_insensitive: bool,
-        word_regexp: bool,
-        text: bool,
+        options: MatcherOptions,
         fallback: Option<Regex>,
     ) -> Result<Self, MatcherError> {
+        let ascii_case_insensitive = fallback.is_some();
+        let MatcherOptions {
+            word_regexp, text, ..
+        } = options;
         // The case-insensitive fast path is built only from ASCII literals.
         // One Unicode simple-fold equivalent occupies at most four UTF-8 bytes.
         let max_match_bytes = literals.iter().map(Vec::len).max().unwrap()
@@ -282,6 +294,12 @@ impl FastLiteralMatcher {
         } else {
             None
         };
+        #[cfg(target_arch = "x86_64")]
+        let filter = if ascii_case_insensitive && !word_regexp && !text {
+            literal_filter::Filter::new(&literals, required_ascii)
+        } else {
+            None
+        };
         let engine = if literals.len() == 1 && !ascii_case_insensitive {
             LiteralEngine::Single(Arc::new(memmem::Finder::new(&literals[0]).into_owned()))
         } else {
@@ -298,6 +316,8 @@ impl FastLiteralMatcher {
             max_match_bytes,
             unicode_fold_leads,
             required_ascii,
+            #[cfg(target_arch = "x86_64")]
+            filter,
             ascii_case_insensitive,
             word_regexp,
             text,
@@ -340,6 +360,12 @@ impl FastLiteralMatcher {
     }
 }
 
+fn ascii_fold_only(b: u8) -> bool {
+    let mut folded = ClassUnicode::new([ClassUnicodeRange::new(char::from(b), char::from(b))]);
+    folded.case_fold_simple();
+    folded.ranges().iter().all(|range| range.end().is_ascii())
+}
+
 fn common_ascii_anchor(literals: &[Vec<u8>]) -> Option<u8> {
     // Intersect the ASCII letters of all alternatives in one pass.
     let common = literals.iter().fold((1u32 << 26) - 1, |mask, literal| {
@@ -350,12 +376,7 @@ fn common_ascii_anchor(literals: &[Vec<u8>]) -> Option<u8> {
     });
     let candidates: Vec<_> = (b'a'..=b'z')
         .filter(|&b| common & (1 << (b - b'a')) != 0)
-        .filter(|&b| {
-            let mut folded =
-                ClassUnicode::new([ClassUnicodeRange::new(char::from(b), char::from(b))]);
-            folded.case_fold_simple();
-            folded.ranges().iter().all(|range| range.end().is_ascii())
-        })
+        .filter(|&b| ascii_fold_only(b))
         .collect();
     let &first = candidates.first()?;
     let pair = memchr::arch::all::packedpair::Pair::new(&candidates);
