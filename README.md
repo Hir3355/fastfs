@@ -1,28 +1,30 @@
 # FastFs
 
 FastFs は、Windows でファイルの検索や読み取りを高速に行う Rust 製ツールです。
-Codex や Claude Code には、PowerShell が不要な **MCP 版をおすすめします**。
+Codex や Claude Code には MCP 版をおすすめします。
 
 ## MCP のセットアップ
 
-1. [最新リリース](https://github.com/Hir3355/fastfs/releases/latest) から Windows x64 用の ZIP をダウンロードします。
-2. ZIP を `%USERPROFILE%\FastFs` に展開します。
-3. **コマンドプロンプト**で、使っているエージェントの登録コマンドを実行します。
+Windows x64 で [install-mcp.cmd](https://github.com/Hir3355/fastfs/releases/latest/download/install-mcp.cmd) をダウンロードし、ダブルクリックします。
+最新版が `%USERPROFILE%\FastFs` に入ります。
+PowerShell 7 のインストールは不要です。
 
-**Codex**
+次に、コマンドプロンプトで使っているエージェントの登録コマンドを実行します。
+
+### Codex
 
 ```bat
 codex mcp add fastfs -- "%USERPROFILE%\FastFs\fastfs.exe" mcp
 ```
 
-**Claude Code**
+### Claude Code
 
 ```bat
 claude mcp add --scope user fastfs -- "%USERPROFILE%\FastFs\fastfs.exe" mcp
 ```
 
 エージェントを再起動すると、FastFs が自動で起動します。
-Windows のスタートアップ登録は不要です。
+更新するときはエージェントを終了し、同じインストーラーを再実行します。
 
 ## 使用例
 
