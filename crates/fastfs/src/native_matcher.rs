@@ -51,6 +51,10 @@ pub(crate) struct MatchRange {
 /// `binary_detection_enabled` before calling `find_at` on a binary buffer.
 pub(crate) trait LineMatcher {
     fn supports_block_search(&self) -> bool;
+    /// True only if a match needs no context beyond its logical line.
+    fn line_local_literal(&self) -> bool {
+        false
+    }
     fn find_at(&self, haystack: &[u8], at: usize) -> Option<MatchRange>;
     fn is_match(&self, line: &[u8]) -> bool;
 }
@@ -243,6 +247,10 @@ impl NativeMatcher {
 }
 
 impl LineMatcher for NativeMatcher {
+    fn line_local_literal(&self) -> bool {
+        self.literal_overlap().is_some()
+    }
+
     fn supports_block_search(&self) -> bool {
         Self::supports_block_search(self)
     }
@@ -333,10 +341,36 @@ impl FastLiteralMatcher {
             return self.find_fast(haystack, at, haystack.len());
         }
 
-        // The slice ASCII test is vectorized. Mixed input uses the full
-        // Unicode regex (including matches straddling an ASCII prefix).
-        if haystack[at..].is_ascii() {
-            return self.find_fast(haystack, at, haystack.len());
+        // Avoid testing the entire remaining suffix for ASCII at every hit.
+        // A triple is necessary, but may occur anywhere inside a match.
+        // Back up by its maximum width so we keep leftmost-first semantics.
+        #[cfg(target_arch = "x86_64")]
+        let at = if haystack.len() - at >= 256
+            && let Some(filter) = self.filter
+        {
+            let candidate = filter.first(&haystack[at..])?;
+            at + candidate.saturating_sub(self.max_match_bytes)
+        } else {
+            at
+        };
+        // With repeated Unicode-only hits (e.g. Kelvin), an unbounded
+        // ASCII search would rescan the entire suffix for every match.
+        let probe_end = (at + 256).min(haystack.len());
+        let may_fold = |bytes: &[u8]| {
+            self.unicode_fold_leads
+                .iter()
+                .any(|&lead| memchr::memchr(lead, bytes).is_some())
+        };
+        if !self.word_regexp && !may_fold(&haystack[at..probe_end]) {
+            let found = self.find_fast(haystack, at, haystack.len());
+            // Check only bytes that can change the first match, including
+            // longer alternatives starting at the very same position.
+            let end = found.map_or(haystack.len(), |m| {
+                (m.start + self.max_match_bytes).min(haystack.len())
+            });
+            if end <= probe_end || !may_fold(&haystack[probe_end..end]) {
+                return found;
+            }
         }
         self.fallback.as_ref().and_then(|regex| {
             regex
@@ -850,6 +884,42 @@ mod tests {
 
     fn build(pattern: &str, options: MatcherOptions) -> NativeMatcher {
         NativeMatcher::build(pattern, options).unwrap()
+    }
+
+    #[test]
+    fn insensitive_search_matches_regex_at_every_offset() {
+        for pattern in [
+            "sqlite3|xq02kelvin",
+            "queryſ|query",
+            "querys|query",
+            "query|querys",
+            "key|kelvin",
+            "needle",
+            "s|ks",
+            "abcde|bc",
+            "12abc|34xy",
+        ] {
+            let matcher = build(
+                pattern,
+                MatcherOptions {
+                    ignore_case: true,
+                    ..Default::default()
+                },
+            );
+            let reference = regex_automata::meta::Regex::new(&format!("(?i:{pattern})")).unwrap();
+            let mut data = vec![b'!'; 301];
+            data.extend_from_slice("語queRYſ queryS ſqLITE3 Xq02Kelvin".as_bytes());
+            data.extend_from_slice(b"\xff\xfe\x00 NEedle x abcde 12ABC 34XY\n");
+            data.extend_from_slice("ſ Key key kelvin needle".as_bytes());
+            data.resize(800, b'.');
+            for at in 0..=data.len() {
+                let actual = matcher.find_at(&data, at).map(|m| (m.start, m.end));
+                let expected = reference
+                    .find(regex_automata::Input::new(&data).range(at..data.len()))
+                    .map(|m| (m.start(), m.end()));
+                assert_eq!(actual, expected, "{pattern} at {at}");
+            }
+        }
     }
 
     #[test]

@@ -470,18 +470,18 @@ impl NativeScanner {
                 ..result
             }),
             WholeFileRead::TooLarge => {
-                let replay = std::mem::take(&mut self.file_buffer);
+                let mut replay = std::mem::take(&mut self.file_buffer);
                 let (encoding, _) = detect_encoding(&replay);
                 if encoding == InputEncoding::Utf8
                     && self.options.binary_detection == BinaryDetection::Quit
                 {
-                    if memchr(b'\0', &replay).is_some() {
-                        return Ok(ScanResult {
-                            binary: true,
-                            ..result
-                        });
-                    }
-                    let tail_has_nul = match stream_contains_nul(&mut source, cancelled) {
+                    // The prefix was already checked during read_whole_file.
+                    // Reuse its allocation for larger, cancellable reads.
+                    let tail_has_nul = match stream_contains_nul(
+                        &mut source,
+                        &mut replay[..512 * 1024],
+                        cancelled,
+                    ) {
                         Ok(found) => found,
                         Err(_error) if is_cancelled(cancelled) => {
                             return Ok(ScanResult {
@@ -1172,6 +1172,7 @@ impl NativeScanner {
         }
 
         let mut line_number = 1_u64;
+        let mut defer_probe = 0;
         loop {
             if self.options.binary_detection == BinaryDetection::Quit
                 && memchr(b'\0', &self.line_buffer).is_some()
@@ -1200,6 +1201,25 @@ impl NativeScanner {
             )? {
                 StreamFlow::Continue => {}
                 StreamFlow::Stopped => return Ok(result),
+            }
+            if defer_probe > 0 {
+                defer_probe -= 1;
+            } else if matcher.line_local_literal() && state.after_remaining == 0 {
+                let skip = match literal_skip(&mut reader, matcher, self.options) {
+                    Ok(n) => n,
+                    Err(_) if is_cancelled(cancelled) => {
+                        result.cancelled = true;
+                        return Ok(result);
+                    }
+                    Err(e) => return Err(e),
+                };
+                line_number = line_number.saturating_add(skip);
+                // Avoid re-probing every line of the same context or dense
+                // cluster of hits. Deferral only disables the optimization.
+                defer_probe = self
+                    .options
+                    .before_context
+                    .max(if skip == 0 { 8 } else { 0 });
             }
             self.next_line_buffer.clear();
             let (has_next, next_line_terminator) =
@@ -1346,14 +1366,14 @@ impl<R: Seek> Seek for CancelReader<'_, R> {
 
 fn stream_contains_nul<R: Read>(
     reader: &mut R,
+    buffer: &mut [u8],
     cancelled: Option<&AtomicBool>,
 ) -> io::Result<bool> {
-    let mut buffer = [0_u8; 8 * 1024];
     loop {
         if is_cancelled(cancelled) {
             return Err(cancellation_error());
         }
-        let read = reader.read(&mut buffer)?;
+        let read = reader.read(buffer)?;
         if read == 0 {
             return Ok(false);
         }
@@ -1679,6 +1699,35 @@ where
 
 fn reached_limit(current: u64, maximum: Option<u64>) -> bool {
     maximum.is_some_and(|maximum| current >= maximum)
+}
+
+// The literal cannot span LF. Leave incomplete lines, the first potential
+// hit or NUL, and all requested before-context for the normal line reader.
+fn literal_skip(
+    reader: &mut impl BufRead,
+    matcher: &impl LineMatcher,
+    options: ScannerOptions,
+) -> io::Result<u64> {
+    let buf = loop {
+        match reader.fill_buf() {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            other => break other?,
+        }
+    };
+    if buf.len() < 256 {
+        return Ok(0);
+    }
+    let mut stop = matcher.find_at(buf, 0).map_or(buf.len(), |m| m.start);
+    if options.binary_detection == BinaryDetection::Quit {
+        stop = memchr(0, &buf[..stop]).unwrap_or(stop);
+    }
+    let Some(last) = memrchr(b'\n', &buf[..stop]) else {
+        return Ok(0);
+    };
+    let skip = context_start(buf, last + 1, options.before_context);
+    let lines = memchr_iter(b'\n', &buf[..skip]).count();
+    reader.consume(skip);
+    Ok(lines as u64)
 }
 
 fn read_utf8_logical_line<R: BufRead>(
@@ -2160,6 +2209,62 @@ mod tests {
 
     fn compress(bytes: &[u8]) -> Vec<u8> {
         zstd::stream::encode_all(bytes, 1).unwrap()
+    }
+
+    #[test]
+    fn literal_stream_skip_matches_line_reader_for_context_limits_and_binary() {
+        let matcher = NativeMatcher::build(
+            "needle|kelvin",
+            MatcherOptions {
+                ignore_case: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut input = "abc 日本語\r\n".repeat(300);
+        input.push_str(&"x".repeat(1031));
+        input.push_str("Kelvin\r\nab\nNEEDLE\n");
+        input.push_str(&"no match\n".repeat(800));
+        input.push_str("needle last");
+        for tail in ["", "\r\nmore\n\0binary\nneedle"] {
+            let data = format!("{input}{tail}");
+            for options in [
+                ScannerOptions::default(),
+                ScannerOptions {
+                    before_context: 3,
+                    after_context: 2,
+                    ..Default::default()
+                },
+                ScannerOptions {
+                    before_context: 90,
+                    after_context: 4,
+                    max_matches: Some(1),
+                    ..Default::default()
+                },
+                ScannerOptions {
+                    mode: ScanMode::Count,
+                    ..Default::default()
+                },
+                ScannerOptions {
+                    mode: ScanMode::FilesWithMatches,
+                    ..Default::default()
+                },
+            ] {
+                let scan = |capacity| {
+                    let reader = BufReader::with_capacity(capacity, data.as_bytes());
+                    let mut sink = RecordingSink::default();
+                    let result = NativeScanner::new(options)
+                        .scan_utf8_stream(reader, &matcher, &mut sink, None, Default::default())
+                        .unwrap();
+                    (result, sink.events)
+                };
+                // Always below the block probe threshold.
+                let reference = scan(127);
+                for capacity in [257, 511, 1033, 65536] {
+                    assert_eq!(scan(capacity), reference, "capacity={capacity}");
+                }
+            }
+        }
     }
 
     #[test]
