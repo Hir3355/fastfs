@@ -1,4 +1,4 @@
-//! Read a bounded prefix of sibling directories concurrently. Only the
+//! Read a bounded prefix of sibling subtrees concurrently. Only the
 //! consumer checks filters, reports errors and emits entries, in DFS order.
 use std::{
     collections::VecDeque,
@@ -16,11 +16,21 @@ use std::{
 type Opened = io::Result<Entries>;
 type Job = (PathBuf, mpsc::Sender<Opened>);
 const WINDOW: usize = 64;
+// Frames higher up the DFS stack can hold completed replies while we descend.
+// Bound all such jobs together, not just jobs still in the worker queue.
+const MAX_PENDING: usize = 2 * WINDOW;
 const ACTIVATE: u8 = 16;
 const PREFIX: usize = 8;
+// Shared by all descendants of ONE job, not multiplied at each level.
+const SUBTREE_BUDGET: usize = 12;
+
+enum Prefetch {
+    Waiting(mpsc::Receiver<Opened>),
+    Ready(Box<Opened>),
+}
 struct Pending {
     entry: io::Result<DirEntry>,
-    opened: Option<mpsc::Receiver<Opened>>,
+    opened: Option<Prefetch>,
 }
 
 #[derive(Default)]
@@ -28,6 +38,7 @@ pub(super) struct Pool {
     tx: Option<mpsc::SyncSender<Job>>,
     workers: Vec<thread::JoinHandle<()>>,
     done: Arc<AtomicBool>,
+    pending: usize,
 }
 impl Pool {
     fn start(&mut self) -> bool {
@@ -53,7 +64,11 @@ impl Pool {
                                 let Ok((path, reply)) = job else {
                                     break;
                                 };
-                                let _ = reply.send(fs::read_dir(path).map(Entries::read_ahead));
+                                let mut budget = SUBTREE_BUDGET;
+                                let _ = reply.send(
+                                    fs::read_dir(path)
+                                        .map(|dir| Entries::read_ahead(dir, &mut budget, &stop)),
+                                );
                             }
                         });
                     if let Ok(worker) = worker {
@@ -66,9 +81,11 @@ impl Pool {
         }
         !self.workers.is_empty()
     }
-    fn submit(&self, path: PathBuf) -> Option<mpsc::Receiver<Opened>> {
+    fn submit(&mut self, path: PathBuf) -> Option<mpsc::Receiver<Opened>> {
+        debug_assert!(self.pending < MAX_PENDING);
         let (reply, rx) = mpsc::channel();
         self.tx.as_ref()?.try_send((path, reply)).ok()?;
+        self.pending += 1;
         Some(rx)
     }
 }
@@ -84,75 +101,96 @@ impl Drop for Pool {
 
 pub(super) struct Entries {
     dir: Option<ReadDir>,
-    prefix: std::vec::IntoIter<io::Result<DirEntry>>,
     directories: u8,
     buffered: VecDeque<Pending>,
     ahead: bool,
-    eof: bool,
 }
 impl Entries {
     pub(super) fn plain(dir: ReadDir) -> Self {
-        Self::from_parts(Some(dir), Vec::new())
-    }
-    fn from_parts(dir: Option<ReadDir>, prefix: Vec<io::Result<DirEntry>>) -> Self {
         Self {
-            dir,
-            prefix: prefix.into_iter(),
+            dir: Some(dir),
             directories: 0,
             buffered: VecDeque::new(),
             ahead: false,
-            eof: false,
         }
     }
-    fn read_ahead(mut dir: ReadDir) -> Self {
-        let mut prefix = Vec::new();
+    fn read_ahead(mut dir: ReadDir, budget: &mut usize, stop: &AtomicBool) -> Self {
+        let mut buffered = VecDeque::new();
         for _ in 0..PREFIX {
-            match dir.next() {
-                Some(entry) => prefix.push(entry),
-                None => return Self::from_parts(None, prefix),
+            let Some(entry) = dir.next() else {
+                return Self {
+                    dir: None,
+                    directories: 0,
+                    buffered,
+                    ahead: false,
+                };
+            };
+            let mut opened = None;
+            if *budget > 0
+                && !stop.load(Ordering::Relaxed)
+                && let Some(path) = directory_path(&entry)
+            {
+                *budget -= 1;
+                let child = fs::read_dir(path).map(|dir| Self::read_ahead(dir, budget, stop));
+                opened = Some(Prefetch::Ready(Box::new(child)));
             }
+            buffered.push_back(Pending { entry, opened });
         }
-        Self::from_parts(Some(dir), prefix)
-    }
-    fn next_entry(&mut self) -> Option<io::Result<DirEntry>> {
-        self.prefix.next().or_else(|| self.dir.as_mut()?.next())
+        Self {
+            buffered,
+            ..Self::plain(dir)
+        }
     }
     pub(super) fn next(
         &mut self,
         pool: &mut Pool,
     ) -> Option<(io::Result<DirEntry>, Option<Opened>)> {
-        if !self.ahead {
-            let entry = self.next_entry()?;
-            if self.directories < ACTIVATE && is_dir(&entry) {
-                self.directories += 1;
-                if self.directories == ACTIVATE {
-                    self.ahead = pool.start();
-                }
-            }
-            return Some((entry, None));
-        }
-        while !self.eof && self.buffered.len() < WINDOW {
-            if let Some(entry) = self.next_entry() {
-                let opened = entry
-                    .as_ref()
-                    .ok()
-                    .filter(|_| is_dir(&entry))
-                    .and_then(|e| pool.submit(e.path()));
+        while self.ahead && self.buffered.len() < WINDOW && pool.pending < MAX_PENDING {
+            let Some(dir) = self.dir.as_mut() else { break };
+            if let Some(entry) = dir.next() {
+                let opened = directory_path(&entry)
+                    .and_then(|path| pool.submit(path))
+                    .map(Prefetch::Waiting);
                 self.buffered.push_back(Pending { entry, opened });
             } else {
-                self.eof = true;
+                self.dir = None;
             }
         }
-        let next = self.buffered.pop_front()?;
-        Some((next.entry, next.opened.and_then(|r| r.recv().ok())))
+        let next = match self.buffered.pop_front() {
+            Some(p) => p,
+            None => Pending {
+                entry: self.dir.as_mut()?.next()?,
+                opened: None,
+            },
+        };
+        if !self.ahead
+            && self.dir.is_some()
+            && self.directories < ACTIVATE
+            && directory(&next.entry).is_some()
+        {
+            self.directories += 1;
+            if self.directories == ACTIVATE || (self.directories == 2 && !pool.workers.is_empty()) {
+                self.ahead = pool.start();
+            }
+        }
+        let opened = match next.opened {
+            Some(Prefetch::Waiting(rx)) => {
+                pool.pending -= 1;
+                rx.recv().ok()
+            }
+            Some(Prefetch::Ready(entries)) => Some(*entries),
+            None => None,
+        };
+        Some((next.entry, opened))
     }
 }
-fn is_dir(entry: &io::Result<DirEntry>) -> bool {
-    entry
-        .as_ref()
-        .ok()
-        .and_then(|e| e.file_type().ok())
-        .is_some_and(|t| t.is_dir() && !t.is_symlink())
+fn directory_path(entry: &io::Result<DirEntry>) -> Option<PathBuf> {
+    directory(entry).map(DirEntry::path)
+}
+fn directory(entry: &io::Result<DirEntry>) -> Option<&DirEntry> {
+    let entry = entry.as_ref().ok()?;
+    let kind = entry.file_type().ok()?;
+    (kind.is_dir() && !kind.is_symlink()).then_some(entry)
 }
 
 #[cfg(test)]
@@ -187,6 +225,32 @@ mod tests {
     }
 
     #[test]
+    fn subtree_budget_and_cancellation_leave_the_rest_for_the_consumer() {
+        let root = std::env::temp_dir().join(format!("fastfs-find-depth-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let mut leaf = root.clone();
+        for _ in 0..SUBTREE_BUDGET + 3 {
+            leaf.push("a");
+            fs::create_dir(&leaf).unwrap();
+        }
+        let mut expected = Vec::new();
+        ordered(&root, &mut expected);
+        for stopped in [false, true] {
+            let mut budget = SUBTREE_BUDGET;
+            let mut entries = Entries::read_ahead(
+                fs::read_dir(&root).unwrap(),
+                &mut budget,
+                &AtomicBool::new(stopped),
+            );
+            assert_eq!(budget, if stopped { SUBTREE_BUDGET } else { 0 });
+            let mut out = Vec::new();
+            prefetched(&mut entries, &mut Pool::default(), &mut out, usize::MAX);
+            assert_eq!(out, expected);
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn nested_read_ahead_keeps_dfs_order_and_can_stop_mid_window() {
         let root = std::env::temp_dir().join(format!("fastfs-find-prefix-{}", std::process::id()));
         fs::create_dir(&root).unwrap();
@@ -214,6 +278,9 @@ mod tests {
                 limit,
             );
             assert_eq!(out, expected[..limit.min(expected.len())]);
+            if limit > expected.len() {
+                assert_eq!(pool.pending, 0);
+            }
         }
         fs::remove_dir_all(root).unwrap();
     }
