@@ -15,6 +15,9 @@ use memchr::{memchr, memchr_iter, memrchr};
 
 use crate::native_matcher::LineMatcher;
 
+#[cfg(windows)]
+mod parallel_file;
+
 const READ_BUFFER_SIZE: usize = 64 * 1024;
 const MAX_BLOCK_BYTES: usize = 16 * 1024 * 1024;
 const MAX_COLLECTED_BLOCK_MATCHES: usize = 64 * 1024;
@@ -228,6 +231,24 @@ impl NativeScanner {
         self.file_read_limit = 1024 * 1024;
     }
 
+    pub(crate) fn scan_literal_file(
+        &mut self,
+        file: &mut std::fs::File,
+        _path: &std::path::Path,
+        _len: u64,
+        matcher: &crate::native_matcher::NativeMatcher,
+        overlap: usize,
+        cancelled: Option<&AtomicBool>,
+    ) -> io::Result<Option<ScanResult>> {
+        #[cfg(windows)]
+        if _len >= parallel_file::MIN_BYTES
+            && let Some(r) = self.try_split_file(file, _path, matcher, overlap, cancelled)?
+        {
+            return Ok(Some(r));
+        }
+        self.literal_file_match(file, matcher, overlap, cancelled)
+    }
+
     /// Path-only output needs no line numbers, context, or line allocation.
     /// Return None with the reader rewound for encoded/compressed formats.
     /// In binary-quit mode even a late NUL suppresses the match, but the
@@ -239,18 +260,33 @@ impl NativeScanner {
         overlap: usize,
         cancelled: Option<&AtomicBool>,
     ) -> io::Result<Option<ScanResult>> {
+        let result = self.literal_stream(reader, matcher, overlap, cancelled, true, None)?;
+        if result.is_none() {
+            reader.rewind()?;
+        }
+        Ok(result)
+    }
+
+    fn literal_stream<R: Read>(
+        &mut self,
+        reader: &mut R,
+        matcher: &crate::native_matcher::NativeMatcher,
+        overlap: usize,
+        cancelled: Option<&AtomicBool>,
+        mut first: bool,
+        binary_found: Option<&AtomicBool>,
+    ) -> io::Result<Option<ScanResult>> {
         let mut result = ScanResult::default();
         if self.options.max_matches == Some(0) {
             return Ok(Some(result));
         }
         let quit_binary = self.options.binary_detection == BinaryDetection::Quit;
         let ascii_anchor = matcher.required_ascii_case_pair();
-        let mut first = true;
         let mut keep = 0;
         let mut chunk = READ_BUFFER_SIZE;
         let buf = &mut self.file_buffer;
         loop {
-            if is_cancelled(cancelled) {
+            if is_cancelled(cancelled) || is_cancelled(binary_found) {
                 return Ok(Some(ScanResult {
                     cancelled: true,
                     ..Default::default()
@@ -289,7 +325,6 @@ impl NativeScanner {
                 if encoding != InputEncoding::Utf8
                     || crate::compression::detect(&buf[..len]).is_some()
                 {
-                    reader.rewind()?;
                     return Ok(None);
                 }
                 first = false;

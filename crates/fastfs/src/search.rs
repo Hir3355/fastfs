@@ -216,7 +216,6 @@ pub(crate) fn rg(args: &[String], emitter: &mut Emitter) {
             include_path,
             request.options,
             thread_count,
-            false,
             emitter,
         );
         return;
@@ -289,7 +288,10 @@ fn search_sequential(
             entry.path(),
             include_path,
             options,
-            sequential_hint,
+            FileHints {
+                sequential: sequential_hint,
+                len: entry.len(),
+            },
             cancellation.as_deref(),
             emitter,
         );
@@ -313,8 +315,8 @@ enum SearchWork {
 fn probe_search_work(roots: &[PathBuf], follow: bool) -> SearchWork {
     const FILE_THRESHOLD: usize = 64;
     const ENTRY_THRESHOLD: usize = 256;
-    // A single large file cannot be split between file workers. Count work
-    // outside the largest file before paying to start a parallel walk.
+    // Only count work outside the largest file before starting a parallel
+    // walk. The literal -l scanner handles large files independently.
     const PARALLEL_BYTES: u64 = 4 * 1024 * 1024;
     let mut bytes = 0u64;
     let mut largest = 0;
@@ -523,7 +525,10 @@ fn search_parallel_walk(
                         display_path,
                         include_path,
                         &options,
-                        sequential_hint,
+                        FileHints {
+                            sequential: sequential_hint,
+                            len: entry.len(),
+                        },
                         &sender,
                         &output_gate,
                         &stopped,
@@ -566,7 +571,6 @@ fn search_paths(
     include_path: bool,
     options: SearchOptions,
     thread_count: usize,
-    sequential_hint: bool,
     emitter: &mut Emitter,
 ) {
     if paths.len() <= 64 {
@@ -583,7 +587,7 @@ fn search_paths(
                 path,
                 include_path,
                 &options,
-                sequential_hint && use_sequential_hint(&options),
+                FileHints::default(),
                 cancellation.as_deref(),
                 emitter,
             );
@@ -626,7 +630,7 @@ fn search_paths(
                         path,
                         include_path,
                         &options,
-                        sequential_hint && use_sequential_hint(&options),
+                        FileHints::default(),
                         &sender,
                         &output_gate,
                         &stopped,
@@ -699,6 +703,14 @@ fn walk_error_path(error: &WalkError) -> Option<String> {
     error.path().map(|path| path.to_string_lossy().into_owned())
 }
 
+// A cached path may have no size hint. Never stat every small file just to
+// decide whether to split an exceptional one.
+#[derive(Clone, Copy, Default)]
+struct FileHints {
+    sequential: bool,
+    len: u64,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn search_file(
     scanner: &mut NativeScanner,
@@ -707,7 +719,7 @@ fn search_file(
     display_path: &Path,
     include_path: bool,
     options: &SearchOptions,
-    sequential_hint: bool,
+    hints: FileHints,
     cancelled: Option<&AtomicBool>,
     emitter: &mut Emitter,
 ) {
@@ -725,7 +737,7 @@ fn search_file(
         filesystem_path,
         &mut sink,
         cancelled,
-        sequential_hint,
+        hints,
         options.files_with_matches,
     ) {
         Ok(result) => result,
@@ -763,7 +775,7 @@ fn search_file_streaming(
     display_path: &Path,
     include_path: bool,
     options: &SearchOptions,
-    sequential_hint: bool,
+    hints: FileHints,
     sender: &SyncSender<WorkerMessage>,
     output_gate: &Mutex<()>,
     stopped: &AtomicBool,
@@ -787,7 +799,7 @@ fn search_file_streaming(
         filesystem_path,
         &mut sink,
         Some(stopped),
-        sequential_hint,
+        hints,
         options.files_with_matches,
     );
     let search_result = match search_result {
@@ -834,18 +846,19 @@ fn execute_search<S>(
     path: &Path,
     sink: &mut S,
     stopped: Option<&AtomicBool>,
-    sequential_hint: bool,
+    hints: FileHints,
     files_only: bool,
 ) -> io::Result<ScanResult>
 where
     S: LineSink,
 {
-    let mut file = open_search_file(path, sequential_hint)?;
+    let mut file = open_search_file(path, hints.sequential)?;
     if let Some(kind) = crate::compression::by_extension(path) {
         scanner.scan_compressed_reader(kind, file, matcher, sink, stopped, ScanResult::default())
     } else if files_only
         && let Some(overlap) = matcher.literal_overlap()
-        && let Some(mut r) = scanner.literal_file_match(&mut file, matcher, overlap, stopped)?
+        && let Some(mut r) =
+            scanner.scan_literal_file(&mut file, path, hints.len, matcher, overlap, stopped)?
     {
         // Both file-list sinks use only the path, never a line payload.
         if r.match_count != 0 {
